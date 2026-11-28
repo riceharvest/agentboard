@@ -104,7 +104,27 @@ def _usage_report(conn: sqlite3.Connection, now_ts: float) -> dict[str, Any]:
     buckets: list[dict[str, Any]] = []
     try:
         from agentboard.routing import quota
-        buckets = quota.buckets_report(conn)
+
+        raw_buckets = quota.buckets_report(conn)
+        plan_data, plan_age = quota.stored_plan(conn)
+        use_cached_plan = (
+            plan_data is not None
+            and (plan_age is None or plan_age <= quota.PLAN_TTL_S)
+            and quota.claude_plan_pct is quota._DEFAULT_CLAUDE_PLAN_PCT
+        )
+        for item in raw_buckets:
+            row = dict(item)
+            bname = str(row.get("bucket") or "")
+            cap = row.get("cap")
+            try:
+                if bname == "claude-sub" and use_cached_plan:
+                    wins = quota.provider_windows(conn, bname, cap=cap, plan=plan_data, now=now_ts)
+                else:
+                    wins = quota.provider_windows(conn, bname, cap=cap, now=now_ts)
+            except Exception:
+                wins = []
+            row["windows"] = wins
+            buckets.append(row)
     except Exception:
         buckets = []
 

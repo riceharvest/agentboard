@@ -7,7 +7,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from agentboard.core import db
+from agentboard.core import config, db
 from agentboard.core.models import TASK_TYPES
 
 _TIER_TO_COMPLEXITY = {
@@ -92,6 +92,17 @@ def import_v1_db(
             else []
         )
 
+        v1_caps: dict[str, Any] = {}
+        v1_usage_rates: dict[str, Any] = {}
+        if "control" in tables:
+            for r in src.execute("SELECT key, value FROM control WHERE key IN ('caps', 'usage_rates')"):
+                parsed = _load_json(r["value"], dict)
+                if isinstance(parsed, dict):
+                    if r["key"] == "caps":
+                        v1_caps = parsed
+                    elif r["key"] == "usage_rates":
+                        v1_usage_rates = parsed
+
         # Determine active boards (have open/claimed tasks or explicit workdir/description)
         active_board_names: set[str] = {str(t.get("board") or "main") for t in open_tasks}
         for bname, binfo in boards_by_name.items():
@@ -103,6 +114,8 @@ def import_v1_db(
         imported_tasks: list[str] = []
         imported_deps = 0
         skipped_deps = 0
+        caps_imported = 0
+        usage_rates_imported = 0
 
         goal_cards: dict[str, dict[str, Any]] = {}
         regular_tasks: list[dict[str, Any]] = []
@@ -121,7 +134,7 @@ def import_v1_db(
             task_deps_map.setdefault(d["task_id"], []).append(d["dep_id"])
 
         def _apply() -> None:
-            nonlocal imported_deps, skipped_deps
+            nonlocal imported_deps, skipped_deps, caps_imported, usage_rates_imported
             for bname in sorted(active_board_names):
                 binfo = boards_by_name.get(bname, {})
                 allowed = _load_json(binfo.get("routes"), list)
@@ -246,6 +259,25 @@ def import_v1_db(
                         except (ValueError, KeyError):
                             skipped_deps += 1
 
+            # Merge caps and usage_rates from v1 control without clobbering existing v2 entries
+            if v1_caps:
+                cur_caps = dict(config.get_cfg(v2_conn, "caps") or {})
+                for k, v in v1_caps.items():
+                    if k not in cur_caps:
+                        cur_caps[k] = v
+                        caps_imported += 1
+                if caps_imported:
+                    config.set_cfg(v2_conn, "caps", cur_caps)
+
+            if v1_usage_rates:
+                cur_rates = dict(config.get_cfg(v2_conn, "usage_rates") or {})
+                for k, v in v1_usage_rates.items():
+                    if k not in cur_rates:
+                        cur_rates[k] = v
+                        usage_rates_imported += 1
+                if usage_rates_imported:
+                    config.set_cfg(v2_conn, "usage_rates", cur_rates)
+
         if dry_run:
             with db.tx(v2_conn):
                 _apply()
@@ -267,6 +299,8 @@ def import_v1_db(
         "deps_imported": imported_deps,
         "deps_skipped": skipped_deps,
         "closed_skipped": skipped_closed,
+        "caps_imported": caps_imported,
+        "usage_rates_imported": usage_rates_imported,
         "projects": imported_projects,
         "goals": imported_goals,
         "tasks": imported_tasks,

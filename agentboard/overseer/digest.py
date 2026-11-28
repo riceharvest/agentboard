@@ -235,6 +235,93 @@ def render_waves(waves_data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _fmt_tok(val: Any) -> str:
+    n = int(val or 0)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return str(n)
+
+
+def _quotas_report_safe(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    try:
+        from agentboard.routing import quota
+    except Exception:
+        return []
+    try:
+        raw_buckets = quota.buckets_report(conn)
+    except Exception:
+        return []
+
+    plan_data, plan_age = quota.stored_plan(conn)
+    use_cached_plan = (
+        plan_data is not None
+        and (plan_age is None or plan_age <= quota.PLAN_TTL_S)
+        and quota.claude_plan_pct is quota._DEFAULT_CLAUDE_PLAN_PCT
+    )
+    out: list[dict[str, Any]] = []
+    for item in raw_buckets:
+        bucket = str(item.get("bucket") or "")
+        if not bucket:
+            continue
+        cap = item.get("cap")
+        try:
+            if bucket == "claude-sub" and use_cached_plan:
+                raw_wins = quota.provider_windows(conn, bucket, cap=cap, plan=plan_data)
+            else:
+                raw_wins = quota.provider_windows(conn, bucket, cap=cap)
+        except Exception:
+            raw_wins = []
+        windows: list[dict[str, Any]] = []
+        for w in raw_wins:
+            resets_at = w.get("resets_at")
+            resets_iso = (
+                datetime.fromtimestamp(float(resets_at)).isoformat(timespec="minutes")
+                if resets_at is not None
+                else None
+            )
+            windows.append(
+                {
+                    "name": str(w.get("name") or ""),
+                    "used_pct": round(float(w.get("used") or 0.0), 1),
+                    "max_pct": round(float(w.get("max_pct") or 100.0), 1),
+                    "window_s": float(w.get("window_s") or 0.0),
+                    "lead_h": float(w.get("lead_h") or 0.0),
+                    "hard_pace": bool(w.get("hard_pace")),
+                    "resets_at": float(resets_at) if resets_at is not None else None,
+                    "resets_iso": resets_iso,
+                }
+            )
+        out.append(
+            {
+                "bucket": bucket,
+                "5h": dict(item.get("5h") or {}),
+                "24h": dict(item.get("24h") or {}),
+                "7d": dict(item.get("7d") or {}),
+                "windows": windows,
+                "cap": dict(cap) if isinstance(cap, dict) else cap,
+                "cap_hit": item.get("cap_hit"),
+                "limit": dict(item["limit"]) if isinstance(item.get("limit"), dict) else None,
+                "launch_budget": int(item.get("launch_budget") or 0),
+                "budget_why": str(item.get("budget_why") or ""),
+                "pacer": dict(item.get("pacer") or {}),
+            }
+        )
+    return out
+
+
+def _fmt_cap_summary(cap: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for k, v in cap.items():
+        if isinstance(v, dict):
+            inner = ",".join(f"{ik}:{iv}" for ik, iv in v.items())
+            parts.append(f"{k}={{{inner}}}")
+        else:
+            parts.append(f"{k}={v}")
+    return " ".join(parts)
+
+
 def _route_scoreboard_safe(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     try:
         from agentboard.routing import router
@@ -538,6 +625,7 @@ def build_digest_data(
         "recent_completed": recent_completed,
         "waves": waves_data,
         "routes": _route_scoreboard_safe(conn),
+        "quotas": _quotas_report_safe(conn),
         "budget": {
             "daily_spent_usd": daily_spent,
             "daily_limit_usd": daily_limit,
@@ -661,6 +749,53 @@ def build_digest(
         lines = ["### Project Budgets"]
         for bp in budget["projects"]:
             lines.append(f"- {bp['project']}: ${bp['spent_usd']:.2f} / ${bp['budget_usd']:.2f} ({bp['pct']}%)")
+        sections.append("\n".join(lines))
+
+    if data.get("quotas"):
+        q_sorted = sorted(
+            data["quotas"],
+            key=lambda q: (
+                not bool(q.get("cap_hit")),
+                not bool(q.get("limit")),
+                not bool(q.get("windows")),
+                not bool(q.get("cap")),
+                -(int((q.get("7d") or {}).get("runs") or 0) + int((q.get("7d") or {}).get("calls") or 0)),
+                q["bucket"],
+            ),
+        )
+        lines = ["## Subscription Quotas & Pacing"]
+        for q in q_sorted[:20]:
+            segs: list[str] = []
+            win_stats = []
+            for lbl in ("5h", "24h", "7d"):
+                wt = q.get(lbl) or {}
+                win_stats.append(
+                    f"{lbl}={int(wt.get('runs') or 0)}r/{_fmt_tok(wt.get('output'))}/${float(wt.get('cost_usd') or 0.0):.2f}"
+                )
+            segs.append(" ".join(win_stats))
+            if q.get("windows"):
+                pw_s = ", ".join(
+                    f"{w['name']}={w['used_pct']:.0f}%/{w['max_pct']:.0f}%"
+                    + (
+                        f" rst {datetime.fromtimestamp(w['resets_at']).strftime('%m-%d %H:%M')}"
+                        if w.get("resets_at") is not None
+                        else ""
+                    )
+                    for w in q["windows"]
+                )
+                segs.append(f"win: {pw_s}")
+            pacer = q.get("pacer") or {}
+            used_iv = int(pacer.get("used_in_interval") or 0)
+            iv = pacer.get("interval") or "10m"
+            segs.append(f"budget={used_iv}/{q['launch_budget']}/{iv} ({q['budget_why'] or 'aimd'})")
+            if isinstance(q.get("cap"), dict) and q["cap"]:
+                segs.append(f"cap: {_fmt_cap_summary(q['cap'])}")
+            if q.get("cap_hit"):
+                segs.append(f"CAP_HIT: {q['cap_hit']}")
+            if isinstance(q.get("limit"), dict):
+                lim = q["limit"]
+                segs.append(f"LIMIT({lim.get('kind', 'cooldown')}): {lim.get('reason') or ''}")
+            lines.append(f"- **{q['bucket']}**: " + " | ".join(segs))
         sections.append("\n".join(lines))
 
     text = "\n\n".join(sections)

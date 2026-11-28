@@ -431,3 +431,91 @@ def test_run_overseer_turn_headless_adapter_path(conn, tmp_path: Path, monkeypat
 
     run = db.get_run(conn, res["run_id"])
     assert run is not None and run.outcome == "done" and run.output == 100
+
+
+def test_digest_subscription_quotas_windows_and_cap_hits(conn, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agentboard.prompts import composer
+    from agentboard.routing import quota
+
+    config.set_cfg(
+        conn,
+        "caps",
+        {
+            "claude-sub": {"window": "5h", "max_5h_pct": 80.0, "max_7d_pct": 95.0, "pace_lead_h": 0.25, "pace_7d_lead_h": 1.0},
+            "openai-codex": {"window": "5h", "pace_lead_h": 6.0},
+            "hermes-opencode-go": {
+                "provider": "opencode-go",
+                "max_pct": {"5h": 90, "7d": 90, "30d": 90},
+                "pace_lead_h": 1.0,
+                "windows": {"7d": 40.0, "30d": 85.0},
+            },
+        },
+    )
+    db.upsert_route(
+        conn,
+        "codex:gpt-5",
+        "codex",
+        model="gpt-5",
+        bucket="openai-codex",
+        health_state="cooldown",
+        cooldown_until=db.now() + 600.0,
+        cooldown_reason="rate limit",
+    )
+    db.record_usage(conn, "claude", "c1", harness="claude", bucket="claude-sub", output=12500, cost_usd=0.0)
+    db.record_usage(conn, "hermes", "h1", harness="hermes", bucket="hermes-opencode-go", output=4000, cost_usd=1.25)
+
+    future_ts = db.now() + 7200.0
+    monkeypatch.setattr(
+        quota,
+        "claude_plan_pct",
+        lambda: {
+            "five_hour": 84.0,
+            "seven_day": 32.0,
+            "five_hour_resets": "2099-01-01T12:00:00Z",
+            "seven_day_resets": "2099-01-06T12:00:00Z",
+        },
+    )
+    monkeypatch.setattr(
+        quota,
+        "codex_rate_limits",
+        lambda: [{"name": "primary", "used": 22.0, "window_s": 5 * 3600.0, "resets_at": future_ts}],
+    )
+    monkeypatch.setattr(
+        quota,
+        "opencode_go_usage",
+        lambda: {
+            "rolling": {"percent": 15.0, "limited": False, "resets_at": future_ts},
+            "weekly": {"percent": 45.0, "limited": False, "resets_at": future_ts + 86400.0},
+            "monthly": {"percent": 60.0, "limited": False, "resets_at": future_ts + 7 * 86400.0},
+        },
+    )
+
+    data = digest.build_digest_data(conn)
+    by_b = {q["bucket"]: q for q in data["quotas"]}
+    assert {"claude-sub", "openai-codex", "hermes-opencode-go"} <= set(by_b)
+    c_sub = by_b["claude-sub"]
+    assert c_sub["5h"]["output"] == 12500
+    assert c_sub["cap_hit"] and "5h usage 84% >= 80%" in c_sub["cap_hit"]
+    assert [w["name"] for w in c_sub["windows"]] == ["5h", "7d"]
+    assert c_sub["windows"][0]["used_pct"] == 84.0
+    assert c_sub["windows"][0]["resets_iso"] is not None
+
+    go_b = by_b["hermes-opencode-go"]
+    assert [w["name"] for w in go_b["windows"]] == ["5h", "7d", "30d"]
+    assert go_b["24h"]["cost_usd"] == pytest.approx(1.25)
+
+    cx_b = by_b["openai-codex"]
+    assert cx_b["limit"] is not None and cx_b["limit"]["kind"] == "cooldown"
+    assert cx_b["windows"][0]["used_pct"] == 22.0
+
+    md = digest.build_digest(conn)
+    assert "## Subscription Quotas & Pacing" in md
+    assert "**claude-sub**" in md
+    assert "CAP_HIT:" in md
+    assert "5h=84%/80%" in md
+    assert "LIMIT(cooldown):" in md
+    assert "30d=60%/90%" in md
+
+    overseer_md = composer.load_prompt_template("overseer")
+    assert "## Subscription Quotas & Pacing" in overseer_md
+    assert "ab route caps set" in overseer_md

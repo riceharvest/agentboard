@@ -707,17 +707,113 @@ def _h_route_disable(ctx: CommandContext, args: dict[str, Any]) -> dict[str, Any
     ).to_dict()
 
 
+def _parse_json_dict_arg(raw: Any, flag: str) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    try:
+        parsed = json.loads(str(raw))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{flag} must be valid JSON object: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{flag} must be a JSON object")
+    return parsed
+
+
 def _h_route_caps(ctx: CommandContext, args: dict[str, Any]) -> dict[str, Any]:
     caps = dict(config.get_cfg(ctx.conn, "caps") or {})
-    bucket = args.get("bucket")
-    if bucket and args.get("set_json"):
-        spec = json.loads(str(args["set_json"]))
-        caps[str(bucket)] = spec
+    action = str(args.get("action") or "ls")
+    bucket = str(args["bucket"]).strip() if args.get("bucket") else None
+
+    option_keys = (
+        "window",
+        "max_output",
+        "max_cost",
+        "max_runs",
+        "max_calls",
+        "max_5h_pct",
+        "max_7d_pct",
+        "pace_lead_h",
+        "pace_7d_lead_h",
+        "ignore_7d_until",
+        "provider",
+        "windows",
+        "max_pct",
+        "set_json",
+    )
+    has_options = any(args.get(k) is not None for k in option_keys)
+
+    if args.get("rm"):
+        action = "clear"
+    elif action == "ls" and has_options:
+        action = "set"
+
+    if action == "ls":
+        if bucket:
+            return {"caps": {bucket: caps[bucket]} if bucket in caps else {}}
+        return {"caps": caps}
+
+    if not bucket:
+        raise ValueError(f"bucket name is required for `route caps {action}`")
+
+    if action == "clear":
+        existed = bucket in caps
+        caps.pop(bucket, None)
         config.set_cfg(ctx.conn, "caps", caps)
-    elif bucket and args.get("rm"):
-        caps.pop(str(bucket), None)
+        return {"cleared": bucket, "existed": existed, "caps": caps}
+
+    if action == "set":
+        if not has_options:
+            raise ValueError("provide cap options or --set JSON for `route caps set`")
+        if args.get("set_json") is not None:
+            spec = _parse_json_dict_arg(args["set_json"], "--set")
+        else:
+            spec = dict(caps.get(bucket) or {})
+
+        if args.get("window") is not None:
+            win = str(args["window"]).strip()
+            dur_s = db.parse_dur(win)
+            if not dur_s or dur_s <= 0:
+                raise ValueError(f"invalid --window duration: {win!r}")
+            spec["window"] = win
+        for int_k in ("max_output", "max_runs", "max_calls"):
+            if args.get(int_k) is not None:
+                spec[int_k] = int(args[int_k])
+        for flt_k in ("max_cost", "max_5h_pct", "max_7d_pct", "pace_lead_h", "pace_7d_lead_h"):
+            if args.get(flt_k) is not None:
+                spec[flt_k] = float(args[flt_k])
+        if args.get("provider") is not None:
+            prov = str(args["provider"]).strip()
+            if prov:
+                spec["provider"] = prov
+            else:
+                spec.pop("provider", None)
+        if args.get("ignore_7d_until") is not None:
+            raw_ig = args["ignore_7d_until"]
+            if str(raw_ig).strip().lower() in ("", "none", "null", "clear", "0"):
+                spec.pop("ignore_7d_until", None)
+            else:
+                ts = db.parse_time(raw_ig)
+                if ts is None:
+                    raise ValueError(f"invalid --ignore-7d-until value: {raw_ig!r}")
+                spec["ignore_7d_until"] = float(ts)
+        if args.get("windows") is not None:
+            w_dict = _parse_json_dict_arg(args["windows"], "--windows")
+            clean_w: dict[str, float] = {}
+            for dur_k, lim_v in w_dict.items():
+                dur_s = db.parse_dur(str(dur_k))
+                if not dur_s or dur_s <= 0:
+                    raise ValueError(f"invalid duration in --windows: {dur_k!r}")
+                clean_w[str(dur_k)] = float(lim_v)
+            spec["windows"] = clean_w
+        if args.get("max_pct") is not None:
+            mp_dict = _parse_json_dict_arg(args["max_pct"], "--max-pct")
+            spec["max_pct"] = {str(k): float(v) for k, v in mp_dict.items()}
+
+        caps[bucket] = spec
         config.set_cfg(ctx.conn, "caps", caps)
-    return {"caps": caps}
+        return {"bucket": bucket, "cap": spec, "caps": caps}
+
+    raise ValueError(f"unknown route caps action: {action!r}")
 
 
 def _h_route_limits(ctx: CommandContext, args: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1222,11 +1318,25 @@ COMMANDS: tuple[CommandSpec, ...] = (
         ),
     ),
     CommandSpec(
-        "route.caps", "route", "caps", "Inspect or configure bucket caps.", _h_route_caps,
+        "route.caps", "route", "caps", "Inspect or configure bucket caps and subscription pacing guards (ls | set | clear).", _h_route_caps,
         args=(
-            ArgSpec("bucket", positional=True, nargs="?", help="Bucket name to update."),
-            ArgSpec("set_json", ("--set",), help="JSON cap spec for bucket."),
-            ArgSpec("rm", ("--rm",), kind="bool", default=False, help="Remove cap for bucket."),
+            ArgSpec("action", positional=True, nargs="?", default="ls", choices=("ls", "set", "clear"), help="Cap action (ls | set | clear)."),
+            ArgSpec("bucket", positional=True, nargs="?", help="Bucket name (required for set/clear; optional filter for ls)."),
+            ArgSpec("window", ("--window",), help="Rolling soft-cap duration window (e.g. 5h, 24h, 7d)."),
+            ArgSpec("max_output", ("--max-output",), kind="int", help="Soft cap on output tokens in window."),
+            ArgSpec("max_cost", ("--max-cost",), kind="float", help="Soft cap on USD spend in window."),
+            ArgSpec("max_runs", ("--max-runs",), kind="int", help="Soft cap on runs in window."),
+            ArgSpec("max_calls", ("--max-calls",), kind="int", help="Soft cap on usage calls in window."),
+            ArgSpec("max_5h_pct", ("--max-5h-pct",), kind="float", help="Provider 5h window utilization percent cap."),
+            ArgSpec("max_7d_pct", ("--max-7d-pct",), kind="float", help="Provider 7d window utilization percent cap."),
+            ArgSpec("pace_lead_h", ("--pace-lead-h",), kind="float", help="Lead hours before window reset for pacing."),
+            ArgSpec("pace_7d_lead_h", ("--pace-7d-lead-h",), kind="float", help="Lead hours before 7d reset for weekly pacing."),
+            ArgSpec("ignore_7d_until", ("--ignore-7d-until",), help="Ignore 7d cap/pace until time, duration, or epoch (or 'clear')."),
+            ArgSpec("provider", ("--provider",), help="Subscription provider name (e.g. opencode-go)."),
+            ArgSpec("windows", ("--windows",), help="JSON dict of rolling USD cost caps by duration (e.g. '{\"7d\": 40, \"30d\": 85}')."),
+            ArgSpec("max_pct", ("--max-pct",), help="JSON dict of provider percent caps by window (e.g. '{\"5h\": 90, \"7d\": 90, \"30d\": 90}')."),
+            ArgSpec("set_json", ("--set",), help="JSON cap spec for bucket (optional base when setting flags)."),
+            ArgSpec("rm", ("--rm",), kind="bool", default=False, help="Remove cap for bucket (alias for clear)."),
         ),
     ),
     CommandSpec("route.limits", "route", "limits", "Show routes currently in cooldown or degraded state.", _h_route_limits),

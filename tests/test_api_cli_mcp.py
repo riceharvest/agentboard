@@ -77,6 +77,20 @@ def test_snapshot_structure_against_schema(tmp_path: Path, monkeypatch: pytest.M
         run = db.create_run(conn, task_id=t1.id, harness="codex", model="gpt-5", out_path=str(log_file))
         db.post_message(conn, f"goal:{g.id}", "user", "user", "hi overseer")
         db.upsert_route(conn, "codex:gpt-5", "codex", model="gpt-5", bucket="codex")
+        db.upsert_route(conn, "claude:sonnet", "claude", model="claude-sonnet-4-6", bucket="claude-sub")
+        db.kv_set(
+            conn,
+            "_plan",
+            {
+                "data": {
+                    "five_hour": 42.0,
+                    "seven_day": 19.0,
+                    "five_hour_resets": "2099-01-01T12:00:00Z",
+                    "seven_day_resets": "2099-01-06T12:00:00Z",
+                },
+                "ts": db.now(),
+            },
+        )
 
         snap = snapshot.take_snapshot(conn, project="proj1", events_after=0, tail_run=run.id, tail_bytes=200)
         schema_path = Path(__file__).resolve().parent.parent / "agentboard" / "api" / "snapshot.schema.json"
@@ -90,6 +104,10 @@ def test_snapshot_structure_against_schema(tmp_path: Path, monkeypatch: pytest.M
         states = {t["id"]: t["state"] for t in snap["tasks"]}
         assert states[t1.id] == "running"
         assert states[t2.id] == "waiting"
+        buckets_by_name = {b["bucket"]: b for b in snap["usage"]["buckets"]}
+        assert "claude-sub" in buckets_by_name
+        assert [w["name"] for w in buckets_by_name["claude-sub"]["windows"]] == ["5h", "7d"]
+        assert buckets_by_name["claude-sub"]["windows"][0]["used"] == 42.0
     finally:
         conn.close()
 
@@ -289,5 +307,203 @@ def test_import_v1_database(tmp_path: Path) -> None:
         assert t2 is not None
         assert t2.type == "cmd"
         assert t2.deps == ["t_work0001"]
+    finally:
+        v2.close()
+
+
+def test_route_caps_cli_and_mcp(tmp_path: Path) -> None:
+    home = tmp_path / "ab_home"
+    repo_root = Path(__file__).resolve().parent.parent
+    env = _isolated_env(home)
+
+    def run_ab(*args: str) -> dict | list:
+        proc = subprocess.run(
+            [sys.executable, str(repo_root / "ab"), "--home", str(home), "--json", *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        return json.loads(proc.stdout)
+
+    assert run_ab("route", "caps", "ls") == {"caps": {}}
+
+    res1 = run_ab(
+        "route",
+        "caps",
+        "set",
+        "claude-sub",
+        "--window",
+        "5h",
+        "--max-5h-pct",
+        "97",
+        "--max-7d-pct",
+        "97",
+        "--pace-lead-h",
+        "0.25",
+        "--pace-7d-lead-h",
+        "1",
+        "--ignore-7d-until",
+        "+12h",
+    )
+    c_sub = res1["caps"]["claude-sub"]
+    assert c_sub["window"] == "5h"
+    assert c_sub["max_5h_pct"] == 97.0
+    assert c_sub["max_7d_pct"] == 97.0
+    assert c_sub["pace_lead_h"] == 0.25
+    assert c_sub["pace_7d_lead_h"] == 1.0
+    assert isinstance(c_sub["ignore_7d_until"], float)
+
+    # Partial update preserves existing fields and can clear ignore_7d_until
+    res2 = run_ab("route", "caps", "set", "claude-sub", "--max-5h-pct", "90", "--ignore-7d-until", "clear")
+    assert res2["caps"]["claude-sub"]["max_5h_pct"] == 90.0
+    assert res2["caps"]["claude-sub"]["max_7d_pct"] == 97.0
+    assert "ignore_7d_until" not in res2["caps"]["claude-sub"]
+
+    res3 = run_ab(
+        "route",
+        "caps",
+        "set",
+        "hermes-opencode-go",
+        "--provider",
+        "opencode-go",
+        "--windows",
+        '{"7d": 40, "30d": 85}',
+        "--max-pct",
+        '{"5h": 90, "7d": 90, "30d": 90}',
+        "--pace-lead-h",
+        "1",
+    )
+    assert res3["cap"]["provider"] == "opencode-go"
+    assert res3["cap"]["windows"] == {"7d": 40.0, "30d": 85.0}
+    assert res3["cap"]["max_pct"] == {"5h": 90.0, "7d": 90.0, "30d": 90.0}
+
+    res4 = run_ab(
+        "route",
+        "caps",
+        "set",
+        "api-bucket",
+        "--window",
+        "24h",
+        "--max-output",
+        "50000",
+        "--max-cost",
+        "4.5",
+        "--max-runs",
+        "10",
+        "--max-calls",
+        "25",
+    )
+    assert res4["cap"] == {
+        "window": "24h",
+        "max_output": 50000,
+        "max_cost": 4.5,
+        "max_runs": 10,
+        "max_calls": 25,
+    }
+
+    ls_filtered = run_ab("route", "caps", "ls", "api-bucket")
+    assert list(ls_filtered["caps"]) == ["api-bucket"]
+
+    cleared = run_ab("route", "caps", "clear", "api-bucket")
+    assert cleared["cleared"] == "api-bucket" and cleared["existed"] is True
+    assert "api-bucket" not in cleared["caps"]
+    assert "claude-sub" in cleared["caps"]
+
+    # MCP parity for ab_route_caps
+    tools = {t["name"]: t for t in mcp.mcp_tools()}
+    caps_props = tools["ab_route_caps"]["inputSchema"]["properties"]
+    for field in (
+        "action",
+        "bucket",
+        "window",
+        "max_output",
+        "max_cost",
+        "max_runs",
+        "max_calls",
+        "max_5h_pct",
+        "max_7d_pct",
+        "pace_lead_h",
+        "pace_7d_lead_h",
+        "ignore_7d_until",
+        "provider",
+        "windows",
+        "max_pct",
+    ):
+        assert field in caps_props
+
+    resp = mcp.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "ab_route_caps",
+                "arguments": {
+                    "action": "set",
+                    "bucket": "openai-codex",
+                    "window": "5h",
+                    "pace_lead_h": 6.0,
+                },
+            },
+        },
+        home=home,
+    )
+    assert resp is not None and resp["result"]["isError"] is False
+    assert resp["result"]["structuredContent"]["caps"]["openai-codex"] == {
+        "window": "5h",
+        "pace_lead_h": 6.0,
+    }
+
+
+def test_import_v1_preserves_caps_and_usage_rates(tmp_path: Path) -> None:
+    from agentboard.core import config
+
+    v1_path = tmp_path / "v1_control.sqlite"
+    v1 = sqlite3.connect(str(v1_path))
+    v1.executescript(
+        """
+        CREATE TABLE tasks(
+          id TEXT PRIMARY KEY, board TEXT, title TEXT, body TEXT, status TEXT, priority INTEGER,
+          labels TEXT, tier TEXT, harness TEXT, model TEXT, workdir TEXT, runnable INTEGER,
+          attempts INTEGER, max_attempts INTEGER, not_before REAL, cmd TEXT, key TEXT, verify TEXT,
+          created_by TEXT, created_at REAL, updated_at REAL
+        );
+        CREATE TABLE control(key TEXT PRIMARY KEY, value TEXT);
+        """
+    )
+    v1.execute(
+        "INSERT INTO control VALUES('caps', ?)",
+        (json.dumps({"claude-sub": {"max_5h_pct": 97.0}, "openai-codex": {"pace_lead_h": 6.0}}),),
+    )
+    v1.execute(
+        "INSERT INTO control VALUES('usage_rates', ?)",
+        (json.dumps({"hermes-opencode-go": {"input": 0.15, "output": 0.6}, "custom-api": {"input": 1.0, "output": 2.0}}),),
+    )
+    v1.commit()
+    v1.close()
+
+    v2 = db.connect(tmp_path / "v2.sqlite")
+    try:
+        # Pre-seed one bucket in each so merge must NOT clobber existing v2 entries
+        config.set_cfg(v2, "caps", {"claude-sub": {"max_5h_pct": 80.0}})
+        config.set_cfg(v2, "usage_rates", {"custom-api": {"input": 9.9, "output": 9.9}})
+
+        dry = import_v1.import_v1_db(v1_path, v2, dry_run=True)
+        assert dry["caps_imported"] == 1
+        assert dry["usage_rates_imported"] == 1
+        assert config.get_cfg(v2, "caps") == {"claude-sub": {"max_5h_pct": 80.0}}
+
+        res = import_v1.import_v1_db(v1_path, v2, dry_run=False)
+        assert res["caps_imported"] == 1
+        assert res["usage_rates_imported"] == 1
+        assert config.get_cfg(v2, "caps") == {
+            "claude-sub": {"max_5h_pct": 80.0},
+            "openai-codex": {"pace_lead_h": 6.0},
+        }
+        assert config.get_cfg(v2, "usage_rates") == {
+            "custom-api": {"input": 9.9, "output": 9.9},
+            "hermes-opencode-go": {"input": 0.15, "output": 0.6},
+        }
     finally:
         v2.close()

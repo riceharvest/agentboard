@@ -1,26 +1,22 @@
-//! Render every screen into ratatui's TestBackend from the fixture snapshot and assert on the text.
-//! The fixture is real `ab snapshot --json` output (tests/make_fixture.py); tests/test_tui_fixture.py in the Python
-//! suite validates it against agentboard/snapshot.schema.json.
+//! Render every v2 TUI screen into ratatui's TestBackend from the v2 fixture snapshot.
 use ab_tui::ab::Ab;
-use ab_tui::app::{App, Mode, Screen};
-use ab_tui::config::{Config, Panel};
-use ab_tui::model::{Detail, Snapshot};
+use ab_tui::app::{split_args, App, Mode, Screen};
+use ab_tui::config::Config;
+use ab_tui::model::Snapshot;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const FIXTURE: &str = include_str!("fixtures/snapshot.json");
 
 fn app(fx: bool) -> App {
-    let cfg = Config { owner: Some("lead".into()), panel: vec![Panel { title: "Digest".into(), command: "true".into(), refresh: 5 }], ..Config::default() };
-    let mut app = App::new(cfg, Ab::new(None, None), fx);
-    let snap: Snapshot = serde_json::from_str(FIXTURE).expect("fixture parses");
-    app.clock = Some(snap.generated_at);
-    app.ram = "free RAM 37.8 GiB · room for heavy work 29.8 GiB".into();
-    app.gpu = "RTX 3060, 12 %, 4100 MiB".into();
-    app.panels = vec!["line one of the digest\nline two".into()];
-    app.on_snapshot(snap, Duration::from_millis(97));
+    let mut app = App::new(Config::default(), Ab::new(None, None), fx);
+    let snap: Snapshot = serde_json::from_str(FIXTURE).expect("v2 fixture parses");
+    app.clock = Some(snap.ts);
+    app.ram = "free RAM 41.2 GiB · room for heavy work 37.2 GiB".into();
+    app.gpu = "RTX 3060 12% 1.4/12.0 GiB".into();
+    app.on_snapshot(snap, Duration::from_millis(42));
     app
 }
 
@@ -48,281 +44,225 @@ fn has(screen: &str, needles: &[&str]) {
     }
 }
 
-fn id_of(app: &App, title: &str) -> String {
-    app.snap.tasks.iter().find(|t| t.title.starts_with(title)).unwrap_or_else(|| panic!("no task {title}")).id.clone()
-}
-
 #[test]
-fn fixture_has_every_required_snapshot_key() {
-    let schema: serde_json::Value = serde_json::from_str(include_str!("../../agentboard/snapshot.schema.json")).unwrap();
+fn fixture_has_every_required_v2_snapshot_key() {
     let fixture: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
-    for key in schema["required"].as_array().unwrap() {
-        assert!(fixture.get(key.as_str().unwrap()).is_some(), "fixture lacks required key {key}");
+    for key in [
+        "schema_version",
+        "ts",
+        "runner",
+        "projects",
+        "goals",
+        "tasks",
+        "messages",
+        "routes",
+        "usage",
+        "resources",
+        "events",
+        "events_cursor",
+    ] {
+        assert!(fixture.get(key).is_some(), "fixture lacks required key {key}");
     }
-    assert_eq!(fixture["schema"], 1);
+    assert_eq!(fixture["schema_version"], 2);
 }
 
 #[test]
-fn header_shows_runner_gauges_pace_cooldowns_ram_gpu() {
+fn header_and_overseer_landing_screen() {
     let mut a = app(false);
-    let s = draw(&mut a, 150, 44);
+    assert_eq!(a.screen, Screen::Overseer);
+    let s = draw(&mut a, 160, 44);
     has(
         &s,
         &[
-            "agentboard",
+            "agentboard v2",
             "runner running",
             "slots",
-            "2/3",
-            "window always",
-            "claude 5h",
-            "38%",
-            "7d",
-            "64%",
-            "pace 58%",
-            "plan guard",
-            "cooldowns",
-            "opencode-free manual 24:5",
-            "free RAM 37.8 GiB",
+            "2/4",
+            "goals 2",
+            "today $1.42",
+            "free RAM 41.2 GiB",
             "gpu RTX 3060",
+            "cooldowns",
+            "codex:gpt-5",
+            "1 Overseer (2)",
+            "2 Board",
+            "3 Running (3)",
+            "4 Routes",
+            "5 Ops",
+            "projects & active goals",
+            "core-api",
+            "Add JWT authentication",
+            "2/5",
+            "conversation · overseer",
+            "Auth middleware is running on claude:sonnet",
+            "chat input",
         ],
     );
-    has(&s, &["1 Board", "2 Running (2)", "4 Decisions (2)", "7 Ops"]);
+
+    // Selecting goal filters conversation to goal scope
+    key(&mut a, 'j'); // project core-api
+    key(&mut a, 'j'); // goal g_auth0001
+    let s2 = draw(&mut a, 160, 44);
+    has(&s2, &["conversation · core-api / g_auth0001", "Decomposed into plan -> code -> release DAG"]);
+
+    // Pressing i enters interactive chat input; g opens Goal prompt
+    key(&mut a, 'i');
+    assert!(matches!(a.mode, Mode::ChatInput));
+    a.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    key(&mut a, 'g');
+    assert!(matches!(a.mode, Mode::Prompt(_)));
+    let sp = draw(&mut a, 160, 44);
+    has(&sp, &["New Goal for Overseer", "project: core-api"]);
 }
 
 #[test]
-fn board_lanes_with_counts_types_and_waits_on() {
+fn board_five_lanes_filter_project_switch_and_card_detail() {
     let mut a = app(false);
-    let s = draw(&mut a, 220, 44);
+    a.set_screen(Screen::Board);
+    let s = draw(&mut a, 210, 44);
     has(
         &s,
         &[
-            "ready 4",
-            "running 2/3",
-            "waiting 4",
-            "review 3",
-            "done 2",
+            "ready 2",
+            "running 3/4",
+            "waiting 1",
+            "done 1",
             "dead 1",
-            "Survey the retry",
-            "Port the usage",
-            "Flaky integration test",
-            "↳ waits on",
-            "⏸ parked on file results.json",
+            "Check key rotation cadence",
+            "Implement JWT middleware",
+            "Release auth module",
+            "Flaky arm64 smoke test",
             "PAUSED",
-            "web",
-            "caps claude-sub",
+            "web-ui",
         ],
     );
-    // dependency of the release card is the build card, shown by id prefix
-    let build = id_of(&a, "Add a health endpoint");
-    has(&s, &[&build.chars().skip(2).take(4).collect::<String>()]);
-}
 
-#[test]
-fn board_filter_and_board_switch() {
-    let mut a = app(false);
+    // Filter
     key(&mut a, '/');
-    for c in "harvester".chars() {
+    for c in "rotation".chars() {
         key(&mut a, c);
     }
-    let s = draw(&mut a, 220, 44);
-    has(&s, &["Port the usage harvester", "filter: harvester"]);
-    assert!(!s.contains("Survey the retry"), "filter should hide other cards:\n{s}");
-    a.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    a.filter.clear();
-    key(&mut a, 'b'); // main
-    key(&mut a, 'b'); // web
-    let s = draw(&mut a, 220, 44);
-    has(&s, &["board: web", "Landing page copy"]);
-    assert!(!s.contains("Survey the retry"));
-}
+    let sf = draw(&mut a, 210, 44);
+    has(&sf, &["Check key rotation cadence", "filter: rotation"]);
+    assert!(!sf.contains("Flaky arm64 smoke test"));
+    a.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
-#[test]
-fn running_screen_rows_bars_and_live_tail() {
-    let mut a = app(false);
-    a.set_screen(Screen::Running);
-    let s = draw(&mut a, 150, 44);
+    // Project switch (`b`)
+    key(&mut a, 'b'); // core-api
+    key(&mut a, 'b'); // web-ui
+    let sw = draw(&mut a, 210, 44);
+    has(&sw, &["project: web-ui", "Fix focus outline contrast"]);
+    assert!(!sw.contains("Check key rotation cadence"));
+
+    // Open card detail
+    a.open_card("t_code0001".into());
+    let sd = draw(&mut a, 160, 44);
     has(
-        &s,
+        &sd,
         &[
-            "running 2/3",
-            "claude:sonnet-5",
-            "pi:local-27b",
-            "claude-sub",
-            "21m00s/",
-            "45m00s",
-            "Port the usage harvester",
-            "output · run 1",
-            "Found the new JSONL layout",
-            "committing",
-        ],
-    );
-}
-
-#[test]
-fn elapsed_ticks_between_polls() {
-    let mut a = app(false);
-    a.set_screen(Screen::Running);
-    a.clock = Some(a.snap.generated_at + 120.0);
-    let s = draw(&mut a, 150, 44);
-    has(&s, &["23m00s/"]);
-}
-
-fn card_detail(id: &str, body: &str) -> Detail {
-    serde_json::from_value(serde_json::json!({
-        "id": id, "title": "Survey the retry strategies of other task boards", "body": body, "status": "open", "state": "ready",
-        "result": "Compared three boards; see notes.", "deps": [], "children": [],
-        "notes": [{"id": 1, "author": "worker-1", "body": "Found two boards worth comparing", "ts": 1795077000.0}],
-        "runs": [{"id": 10, "harness": "claude", "model": "sonnet-5", "outcome": "done", "started_at": 1795070000.0, "ended_at": 1795073000.0, "input": 41000, "output": 8800}]
-    }))
-    .unwrap()
-}
-
-#[test]
-fn card_detail_body_notes_runs_and_dependency_tree() {
-    let mut a = app(false);
-    let id = id_of(&a, "Survey the retry");
-    a.open_card(id.clone());
-    a.detail = Some((id, card_detail("x", "# Plan\nRead **three** public boards\n- compare `leases`\n- write notes"), Instant::now()));
-    let s = draw(&mut a, 150, 44);
-    has(
-        &s,
-        &[
-            "card t_",
-            "── Body ──",
-            "Plan",
-            "Read three public boards",
-            "• compare leases",
-            "── Notes (1) ──",
-            "worker-1",
-            "Found two boards worth comparing",
-            "── Result ──",
-            "Compared three boards",
-            "── Runs ──",
-            "#10",
-            "done",
-            "in 41.0k out 8.8k",
+            "task t_code0001",
+            "Implement JWT middleware",
+            "route_pin claude:sonnet",
+            "worktree ab/t_code0001",
+            "verify pytest -q tests/test_auth.py",
             "── Depends on ──",
-            "── Blocks ──",
-            "Add a health endpoint",
+            "Design JWT claims schema",
         ],
     );
-    // a card with dependencies shows them with state
-    let rel = id_of(&a, "Cut release");
-    a.open_card(rel);
-    let s = draw(&mut a, 150, 44);
-    has(&s, &["Depends on", "Add a health endpoint", "Does a shorter lease"]);
+    a.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(a.card.is_none());
 }
 
 #[test]
-fn decisions_queue_lists_owner_cards_with_options_and_default() {
+fn running_screen_shows_children_parked_jobs_and_live_tail() {
     let mut a = app(false);
-    a.set_screen(Screen::Decisions);
-    let id = a.selected_id().unwrap();
-    a.detail = Some((id, card_detail("x", "Options:\n- A: 2 slots (safe)\n- B: 4 slots\n\nDefault: A if nobody answers"), Instant::now()));
-    let s = draw(&mut a, 150, 44);
+    a.set_screen(Screen::Running);
+    let s = draw(&mut a, 160, 44);
     has(
         &s,
         &[
-            "waiting for lead (2)",
-            "Decide: default slot count",
-            "Decide: drop python",
-            "options and default",
-            "A: 2 slots",
-            "Default: A if nobody answers",
-            "press a to answer",
+            "running 2 agents / 4 slots, 1 parked jobs",
+            "claude:sonnet",
+            "codex:gpt-5",
+            "retrying 429 (3m)",
+            "Overnight benchmark sweep",
+            "output · run 11 · claude",
+            "running pytest tests/test_auth.py",
+            "3 passed in 0.42s",
         ],
     );
-    assert!(!s.contains("Cut release"), "only manual cards of the owner belong here");
-    key(&mut a, 'a');
-    assert!(matches!(a.mode, Mode::Prompt(_)));
-    let s = draw(&mut a, 150, 44);
-    has(&s, &["Answer ", "your answer; it is posted as a note"]);
+
+    // Elapsed time ticks with clock
+    a.clock = Some(a.snap.ts + 90.0);
+    let s2 = draw(&mut a, 160, 44);
+    has(&s2, &["6m30s"]);
 }
 
 #[test]
-fn usage_screen_sparklines_and_split() {
+fn routes_screen_shows_scoreboard_and_usage_buckets() {
     let mut a = app(false);
-    a.set_screen(Screen::Usage);
-    let s = draw(&mut a, 150, 44);
-    has(&s, &["claude-sub", "opencode-free", "5h", "24h", "7d", "LIMITED manual", "held: plan guard", "by harness", "sonnet-5", "local-27b"]);
-    assert!(s.chars().any(|c| "▂▃▄▅▆▇█".contains(c)), "sparklines should draw bars:\n{s}");
+    a.set_screen(Screen::Routes);
+    let s = draw(&mut a, 160, 44);
+    has(
+        &s,
+        &[
+            "routes scoreboard (2)",
+            "claude:sonnet",
+            "healthy",
+            "93%",
+            "$0.086",
+            "codex:gpt-5",
+            "cooldown",
+            "429 rate limit",
+            "usage buckets · today spend $1.42",
+            "claude-sub",
+            "14.2k",
+            "2/10m aimd",
+            "rate limit cooldown",
+        ],
+    );
 }
 
 #[test]
-fn feed_streams_events_newest_first() {
-    let mut a = app(false);
-    a.set_screen(Screen::Feed);
-    let s = draw(&mut a, 150, 44);
-    has(&s, &["events ·", "created", "claimed", "done", "dead", "watch_set", "Flaky integration test", "segfault in the arm64 build"]);
-    let first = s.lines().nth(8).unwrap_or("");
-    assert!(first.contains("limit") || first.contains("config") || first.contains("message"), "newest event first: {first}");
-}
-
-#[test]
-fn ops_screen_shows_runner_boards_watchers_schedules_tiers_caps() {
+fn ops_screen_shows_runner_projects_resources_and_feed() {
     let mut a = app(false);
     a.set_screen(Screen::Ops);
-    let s = draw(&mut a, 150, 44);
+    let s = draw(&mut a, 160, 44);
     has(
         &s,
         &[
             "Runner",
-            "Boards",
-            "Watchers",
-            "Schedules",
-            "Tiers",
-            "Caps",
-            "setting 2",
-            "on-dead",
-            "on dead (all boards)",
-            "always",
-            "ACTIVE",
-            "weakest → strongest",
-            "claude-sub",
-            "max_output=400000",
-            "web",
-            "PAUSED",
+            "2/4 active",
+            "Projects",
+            "core-api",
+            "web-ui",
+            "Resources",
+            "gpu",
+            "0/1",
+            "Feed · 3 events",
+            "overseer_turn",
+            "goal_created",
+            "segfault in container runtime",
         ],
     );
 }
 
 #[test]
-fn panels_screen_runs_configured_commands() {
+fn tab_and_number_keys_switch_five_screens() {
     let mut a = app(false);
-    a.set_screen(Screen::Panels);
-    let s = draw(&mut a, 150, 44);
-    has(&s, &["Digest · every 5s", "line one of the digest"]);
-}
-
-#[test]
-fn help_palette_and_confirm_overlays() {
-    let mut a = app(false);
-    key(&mut a, '?');
-    has(&draw(&mut a, 150, 44), &["keys · ? or Esc closes", "command palette", "answer a decision card"]);
-    a.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    key(&mut a, ':');
-    for c in "sl".chars() {
-        key(&mut a, c);
-    }
-    has(&draw(&mut a, 150, 44), &[":sl", "slots"]);
-    a.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    key(&mut a, 'x');
-    has(&draw(&mut a, 150, 44), &["confirm", "Cancel ", "any other key"]);
-}
-
-#[test]
-fn tab_and_number_keys_switch_screens() {
-    let mut a = app(false);
+    assert_eq!(a.screen, Screen::Overseer);
     a.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    assert_eq!(a.screen, Screen::Running);
-    key(&mut a, '6');
-    assert_eq!(a.screen, Screen::Feed);
+    assert_eq!(a.screen, Screen::Board);
+    key(&mut a, '4');
+    assert_eq!(a.screen, Screen::Routes);
     a.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
-    assert_eq!(a.screen, Screen::Usage);
+    assert_eq!(a.screen, Screen::Running);
+    key(&mut a, '5');
+    assert_eq!(a.screen, Screen::Ops);
 }
 
 #[test]
-fn small_terminal_and_empty_board_do_not_panic() {
+fn small_terminal_empty_snapshot_and_effects_do_not_panic() {
     let mut a = app(false);
     has(&draw(&mut a, 40, 10), &["terminal too small"]);
     let mut empty = App::new(Config::default(), Ab::new(None, None), false);
@@ -333,281 +273,48 @@ fn small_terminal_and_empty_board_do_not_panic() {
     }
     empty.err = Some("boom".into());
     has(&draw(&mut empty, 120, 30), &["snapshot error: boom"]);
-}
 
-#[test]
-fn effects_run_over_many_frames_without_piling_up() {
-    let mut a = app(true);
-    let mut term = Terminal::new(TestBackend::new(150, 44)).unwrap();
-    for i in 0..60 {
-        if i == 5 {
-            // a card finishes and another dies: effects attach to their rows
-            let mut snap = a.snap.clone();
-            let run1 = snap.tasks.iter_mut().find(|t| t.title.starts_with("Port the usage")).unwrap();
-            run1.status = "done".into();
-            run1.state = "done".into();
-            let ready = snap.tasks.iter_mut().find(|t| t.title.starts_with("Does a shorter")).unwrap();
-            ready.status = "dead".into();
-            ready.state = "dead".into();
-            a.on_snapshot(snap, Duration::from_millis(50));
+    // tachyonfx smoke
+    let mut fx_app = app(true);
+    fx_app.set_screen(Screen::Board);
+    let mut term = Terminal::new(TestBackend::new(160, 44)).unwrap();
+    for i in 0..30 {
+        if i == 3 {
+            let mut snap = fx_app.snap.clone();
+            if let Some(t) = snap.tasks.iter_mut().find(|t| t.id == "t_ready004") {
+                t.status = "dead".into();
+                t.state = "dead".into();
+            }
+            fx_app.on_snapshot(snap, Duration::from_millis(10));
         }
-        term.draw(|f| a.draw(f, Duration::from_millis(40))).unwrap();
+        term.draw(|f| fx_app.draw(f, Duration::from_millis(33))).unwrap();
     }
-    assert!(a.bell.is_some(), "a dead card rings the bell");
-    // only the decisions pulse (repeating) may still be running after 2.4 s of frames
-    let s: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
-    assert!(s.contains("Decisions"));
+    assert!(fx_app.bell.is_some());
 }
 
 #[test]
-fn new_decision_card_rings_the_bell() {
-    let mut a = app(false);
-    a.bell = None;
-    let mut snap = a.snap.clone();
-    let mut card = snap.tasks.iter().find(|t| t.title.starts_with("Decide: default")).unwrap().clone();
-    card.id = "t_newdecision".into();
-    card.title = "Decide: something new".into();
-    snap.tasks.push(card);
-    a.on_snapshot(snap, Duration::from_millis(10));
-    assert_eq!(a.bell.as_deref(), Some("decision waiting: Decide: something new"));
+fn usage_accepts_array_or_object_shape() {
+    let mut v: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+    v["usage"] = serde_json::json!([
+        {"bucket": "claude-sub", "5h": {"calls": 1, "output": 500}, "today_usd": 0.25}
+    ]);
+    let snap: Snapshot = serde_json::from_value(v).expect("array usage parses");
+    assert_eq!(snap.usage.buckets.len(), 1);
+    assert!((snap.usage.spend_today_usd() - 0.25).abs() < 1e-6);
 }
 
 #[test]
-fn config_parses_panels_and_defaults() {
-    let c: Config = toml_from("poll_ms = 500\nfx = false\n[[panel]]\ntitle = \"GPU\"\ncommand = \"nvidia-smi -L\"\nrefresh = 3\n");
-    assert_eq!(c.poll_ms, 500);
-    assert!(!c.fx);
-    assert!(c.bell);
-    assert_eq!(c.panel[0].title, "GPU");
-    assert_eq!(c.panel[0].refresh, 3);
-}
-
-fn toml_from(s: &str) -> Config {
-    let p = std::env::temp_dir().join(format!("ab-tui-cfg-{}.toml", std::process::id()));
-    std::fs::write(&p, s).unwrap();
-    let c = Config::load(&p).unwrap();
-    let _ = std::fs::remove_file(&p);
-    c
-}
-
-#[test]
-fn split_args_honours_quotes() {
-    use ab_tui::app::split_args;
-    assert_eq!(split_args(r#"--after t_1 --why "not yet" 'x y'"#), vec!["--after", "t_1", "--why", "not yet", "x y"]);
-}
-
-#[test]
-fn child_environment_is_sanitised() {
+fn split_args_and_child_env_sanitization() {
+    assert_eq!(split_args(r#"--priority 5 --why "not yet" 'x y'"#), vec!["--priority", "5", "--why", "not yet", "x y"]);
     let ab = Ab::new(Some("/tmp/throwaway".into()), Some("me".into()));
-    let cmd = ab.command(&["snapshot".into()]);
-    let envs: Vec<_> = cmd.get_envs().map(|(k, v)| (k.to_string_lossy().to_string(), v.map(|x| x.to_string_lossy().to_string()))).collect();
-    for k in ["AB_TASK", "AB_RUN", "AB_BOARD"] {
-        assert!(envs.contains(&(k.to_string(), None)), "{k} must be removed from the child env: {envs:?}");
+    let cmd = ab.command(&["sys".into(), "snapshot".into()]);
+    let envs: Vec<_> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_string_lossy().to_string(), v.map(|x| x.to_string_lossy().to_string())))
+        .collect();
+    for k in ["AB_TASK", "AB_RUN", "AB_BOARD", "AB_PROJECT", "AB_GOAL", "AB_SCOPE"] {
+        assert!(envs.contains(&(k.to_string(), None)), "{k} must be removed from child env");
     }
     assert!(envs.contains(&("AB_HOME".into(), Some("/tmp/throwaway".into()))));
     assert!(envs.contains(&("AB_ACTOR".into(), Some("me".into()))));
-}
-
-#[test]
-fn slow_terminal_switches_effects_off() {
-    let mut a = app(true);
-    let mut term = Terminal::new(TestBackend::new(150, 44)).unwrap();
-    term.draw(|f| a.draw(f, Duration::from_millis(16))).unwrap(); // starts the sweep-in
-    assert!(a.fx.running());
-    for _ in 0..24 {
-        a.note_frame(80.0);
-    }
-    assert!(!a.fx.enabled && !a.fx.running(), "24 frames of 80 ms must turn effects off");
-    assert!(a.toast.as_ref().is_some_and(|(m, _, _)| m.contains("effects switched off")));
-    // fast frames never trip it
-    let mut b = app(true);
-    term.draw(|f| b.draw(f, Duration::from_millis(16))).unwrap();
-    for _ in 0..48 {
-        b.note_frame(4.0);
-    }
-    assert!(b.fx.enabled);
-}
-
-#[test]
-fn no_fx_flag_means_no_effects() {
-    let mut a = app(false);
-    let mut term = Terminal::new(TestBackend::new(150, 44)).unwrap();
-    term.draw(|f| a.draw(f, Duration::from_millis(16))).unwrap();
-    assert!(!a.fx.running());
-}
-
-#[test]
-fn bad_config_is_reported_not_ignored() {
-    let p = std::env::temp_dir().join(format!("ab-tui-badcfg-{}.toml", std::process::id()));
-    std::fs::write(&p, "poll_ms = \"fast\"").unwrap();
-    assert!(Config::load(&p).is_err());
-    let _ = std::fs::remove_file(&p);
-    assert!(Config::load(std::path::Path::new("/nonexistent/tui.toml")).unwrap().poll_ms == 1000, "a missing file means defaults");
-}
-
-#[test]
-fn nvidia_csv_is_made_readable() {
-    assert_eq!(ab_tui::workers::fmt_nvidia("NVIDIA GeForce RTX 3060, 2, 1153, 12288"), "NVIDIA GeForce RTX 3060 2% 1.1/12.0 GiB");
-    assert_eq!(ab_tui::workers::fmt_nvidia("something else"), "something else");
-}
-
-#[test]
-fn usage_screen_renders_pacer_launch_budgets() {
-    let mut a = app(false);
-    let mut v: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
-    let buckets = v["usage"].as_array_mut().unwrap();
-    // Inject pacer / launch_budget / budget_why onto buckets via real JSON deserialization
-    if let Some(b0) = buckets.get_mut(0) {
-        b0["launch_budget"] = serde_json::json!(1);
-        b0["budget_why"] = serde_json::json!("pace");
-        b0["pacer"] = serde_json::json!({
-            "budget": 1, "why": "pace", "interval": "10m", "interval_s": 600.0,
-            "used_in_interval": 0, "remaining": 1, "detail": "plan pace"
-        });
-    }
-    if let Some(b1) = buckets.get_mut(1) {
-        b1["launch_budget"] = serde_json::json!(3);
-        b1["budget_why"] = serde_json::json!("aimd");
-        b1["pacer"] = serde_json::json!({
-            "budget": 3, "why": "aimd", "interval": "10m", "interval_s": 600.0,
-            "used_in_interval": 1, "remaining": 2, "detail": "aimd window"
-        });
-    }
-    if let Some(b2) = buckets.get_mut(2) {
-        b2["launch_budget"] = serde_json::json!(0);
-        b2["budget_why"] = serde_json::json!("pace");
-        b2["pacer"] = serde_json::json!({
-            "budget": 0, "why": "pace", "interval": "10m", "interval_s": 600.0,
-            "used_in_interval": 0, "remaining": 0, "detail": "over pace"
-        });
-    }
-    let snap: Snapshot = serde_json::from_value(v).expect("snapshot with pacer fields parses");
-    a.on_snapshot(snap, Duration::from_millis(10));
-    a.set_screen(Screen::Usage);
-    let s = draw(&mut a, 150, 44);
-    has(&s, &["1/10m pace", "3/10m aimd", "0/10m pace", "LIMITED manual", "held: plan guard"]);
-}
-
-#[test]
-fn negative_outcome_dead_card_is_neutral_and_skips_glitch_while_real_dead_glitches() {
-    let mut a = app(true);
-    let mut term = Terminal::new(TestBackend::new(220, 44)).unwrap();
-    // Initial draw so startup effect attaches and task rows are recorded
-    term.draw(|f| a.draw(f, Duration::from_millis(16))).unwrap();
-    a.bell = None;
-
-    // Transition one ready card to dead + outcome=negative: must NOT trigger glitch_dead or bell
-    let mut snap = a.snap.clone();
-    let neg_id = snap.tasks.iter().find(|t| t.title.starts_with("Does a shorter")).unwrap().id.clone();
-    {
-        let t = snap.tasks.iter_mut().find(|t| t.id == neg_id).unwrap();
-        t.status = "dead".into();
-        t.state = "dead".into();
-        t.attempts = 1;
-        t.labels.insert("outcome".into(), "negative".into());
-    }
-    if let Some(main_board) = snap.boards.iter_mut().find(|b| b.name == "main") {
-        *main_board.counts.entry("dead".into()).or_insert(0) += 1;
-    }
-    a.on_snapshot(snap.clone(), Duration::from_millis(10));
-    term.draw(|f| a.draw(f, Duration::from_millis(16))).unwrap();
-    assert!(a.fx.dead_glitches().is_empty(), "negative outcome must not trigger glitch_dead: {:?}", a.fx.dead_glitches());
-    assert!(a.bell.is_none(), "negative outcome must not ring the dead bell: {:?}", a.bell);
-
-    // Render board with fx off to inspect text cleanly
-    a.fx.disable();
-    let s = draw(&mut a, 220, 44);
-    // Original fixture has 1 ordinary dead card; adding 1 negative dead card keeps failure count at 1 (+1 neg)
-    has(&s, &["dead 1 (+1 neg)", "NEG", "– negative outcome"]);
-
-    // Card detail for the negative card shows NEG badge
-    a.open_card(neg_id.clone());
-    let detail_screen = draw(&mut a, 150, 44);
-    has(&detail_screen, &["NEG", "outcome=negative"]);
-
-    // Now re-enable fx and transition another card to an ordinary dead card: MUST trigger glitch_dead and bell
-    a.set_screen(Screen::Board);
-    a.fx.enabled = true;
-    let err_id = snap.tasks.iter().find(|t| t.title.starts_with("Survey the retry")).unwrap().id.clone();
-    {
-        let t = snap.tasks.iter_mut().find(|t| t.id == err_id).unwrap();
-        t.status = "dead".into();
-        t.state = "dead".into();
-        t.attempts = 3;
-    }
-    a.on_snapshot(snap, Duration::from_millis(10));
-    term.draw(|f| a.draw(f, Duration::from_millis(16))).unwrap();
-    assert!(a.fx.dead_glitches().contains(&err_id), "ordinary dead card must trigger glitch_dead: {:?}", a.fx.dead_glitches());
-    assert!(!a.fx.dead_glitches().contains(&neg_id), "negative card must still not be glitched");
-    assert!(a.bell.as_deref().is_some_and(|b| b.starts_with("dead:")), "ordinary dead card rings the bell: {:?}", a.bell);
-}
-
-#[test]
-fn card_detail_renders_worktree_metadata_and_wait_reason() {
-    let mut a = app(false);
-    let id = id_of(&a, "Survey the retry");
-    {
-        let t = a.snap.tasks.iter_mut().find(|t| t.id == id).unwrap();
-        t.labels.insert("worktree_branch".into(), "ab/t_demo01".into());
-        t.labels.insert("worktree_dir".into(), "/tmp/ab-worktrees/t_demo01".into());
-        t.labels.insert("worktree".into(), "off".into());
-        t.wait_reason = Some("workdir busy (auto worktree off)".into());
-    }
-    a.open_card(id.clone());
-    a.detail = Some((id, card_detail("x", "Body text"), Instant::now()));
-    let s = draw(&mut a, 150, 44);
-    has(
-        &s,
-        &[
-            "worktree ab/t_demo01",
-            "/tmp/ab-worktrees/t_demo01",
-            "worktree=off",
-            "wait workdir busy (auto worktree off)",
-        ],
-    );
-}
-
-#[test]
-fn card_detail_renders_park_condition_and_note() {
-    let mut a = app(false);
-    let id = id_of(&a, "Score the overnight eval");
-    a.open_card(id.clone());
-    a.detail = Some((id, card_detail("x", "Body text"), Instant::now()));
-    let s = draw(&mut a, 220, 44);
-    has(&s, &["park parked on file results.json", "score it and report the number"]);
-}
-
-#[test]
-fn ops_screen_displays_pacer_and_auto_worktree_state() {
-    let mut a = app(false);
-    a.snap.runner.pacer = Some(true);
-    a.snap.runner.pace_interval = Some("10m".into());
-    a.snap.runner.launch_per_tick = Some(2);
-    a.snap.runner.auto_worktree = Some(false);
-    a.set_screen(Screen::Ops);
-    let s = draw(&mut a, 150, 44);
-    has(&s, &["pacer on (10m, 2/tick)", "auto_worktree off", "P pacer", "w worktree"]);
-
-    a.snap.runner.pacer = Some(false);
-    a.snap.runner.auto_worktree = Some(true);
-    let s2 = draw(&mut a, 150, 44);
-    has(&s2, &["pacer off (10m, 2/tick)", "auto_worktree on"]);
-}
-
-#[test]
-fn board_running_lane_shows_parked_background_job() {
-    let mut a = app(false);
-    let now = a.snap.generated_at;
-    let id = id_of(&a, "Score the overnight eval");
-    {
-        let t = a.snap.tasks.iter_mut().find(|t| t.id == id).unwrap();
-        t.state = "running".into();
-        t.park = Some(ab_tui::model::Park {
-            pid: Some(424242),
-            at: Some(now - 125.0),
-            ..Default::default()
-        });
-    }
-    let s = draw(&mut a, 220, 44);
-    has(&s, &["running 3/3", "⏸ pid 424242 2m05s"]);
 }

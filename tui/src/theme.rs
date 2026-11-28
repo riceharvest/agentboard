@@ -26,48 +26,69 @@ pub fn fg(c: Color) -> Style {
     Style::default().fg(c).bg(BG)
 }
 
-/// Colour by the `type` label.
+/// Colour by v2 task `type` (`plan`, `code`, `research`, `review`, `release`, `cmd`).
 pub fn kind_color(kind: &str) -> Color {
     match kind {
-        "dive" => Color::Rgb(100, 160, 255),
-        "experiment" => Color::Rgb(200, 130, 255),
+        "plan" => Color::Rgb(120, 180, 255),
+        "code" => Color::Rgb(100, 220, 140),
+        "research" => Color::Rgb(200, 140, 255),
         "review" => Color::Rgb(255, 210, 90),
-        "build" => Color::Rgb(100, 220, 140),
         "release" => Color::Rgb(80, 220, 220),
-        "decision" => Color::Rgb(255, 150, 70),
-        "watch" => Color::Rgb(150, 160, 175),
+        "cmd" => Color::Rgb(165, 175, 190),
         _ => FG,
+    }
+}
+
+pub fn complexity_color(comp: &str) -> Color {
+    match comp {
+        "trivial" => Color::Rgb(140, 150, 165),
+        "standard" => Color::Rgb(220, 225, 235),
+        "hard" => Color::Rgb(255, 205, 90),
+        "critical" => Color::Rgb(255, 110, 150),
+        _ => FG,
+    }
+}
+
+pub fn complexity_tag(comp: &str) -> &'static str {
+    match comp {
+        "trivial" => "T",
+        "standard" => "S",
+        "hard" => "H",
+        "critical" => "C",
+        _ => "?",
     }
 }
 
 pub fn tier_color(tier: &str) -> Color {
     match tier {
-        "low" => Color::Rgb(140, 150, 165),
-        "medium" => Color::Rgb(220, 225, 235),
-        "high" => Color::Rgb(255, 205, 90),
-        "max" => Color::Rgb(255, 110, 150),
+        "eco" => GOOD,
+        "standard" => ACCENT,
+        "strong" => WARN,
+        "frontier" => Color::Rgb(255, 110, 150),
         _ => FG,
     }
 }
 
-pub fn tier_tag(tier: &str) -> &'static str {
-    match tier {
-        "low" => "L",
-        "medium" => "M",
-        "high" => "H",
-        "max" => "X",
-        _ => "?",
+pub fn health_color(state: &str, enabled: bool) -> Color {
+    if !enabled {
+        return DIM;
+    }
+    match state {
+        "healthy" => GOOD,
+        "degraded" | "cooldown" => WARN,
+        "disabled" => BAD,
+        _ => FG,
     }
 }
 
 pub fn event_color(kind: &str) -> Color {
     match kind {
-        "created" => Color::Rgb(100, 200, 255),
-        "claimed" => Color::Rgb(120, 150, 255),
-        "done" => GOOD,
-        "dead" => BAD,
-        "failed" | "failure" => Color::Rgb(255, 140, 80),
-        "watch_fired" => Color::Rgb(220, 140, 255),
+        "goal_created" | "task_created" => Color::Rgb(100, 200, 255),
+        "user_message" | "overseer_turn" | "overseer_journal" => ACCENT,
+        "claimed" | "started" => Color::Rgb(120, 150, 255),
+        "done" | "task_done" => GOOD,
+        "dead" | "task_dead" | "review_fail" => BAD,
+        "verify_failed" | "task_held" | "review_weaker" | "budget_cap" => WARN,
         "runner_reload" | "runner_start" | "runner_stop" => WARN,
         "cancelled" => Color::Rgb(200, 120, 120),
         _ => DIM,

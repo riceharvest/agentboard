@@ -1,5 +1,6 @@
 //! Every read and every action goes through the `ab` CLI. The child environment is sanitised: a TUI started from
-//! inside an agent session must not inherit AB_TASK / AB_RUN / AB_BOARD, and AB_HOME is pinned to --board-home.
+//! inside an agent session must not inherit AB_TASK / AB_RUN / AB_BOARD / AB_PROJECT / AB_GOAL / AB_SCOPE,
+//! and AB_HOME is pinned to --board-home / --home.
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -20,7 +21,7 @@ impl Ab {
 
     pub fn command(&self, args: &[String]) -> Command {
         let mut c = Command::new(&self.bin);
-        for k in ["AB_TASK", "AB_RUN", "AB_BOARD", "AB_JSON"] {
+        for k in ["AB_TASK", "AB_RUN", "AB_RUN_HOME", "AB_BOARD", "AB_PROJECT", "AB_GOAL", "AB_SCOPE", "AB_JSON"] {
             c.env_remove(k);
         }
         if let Some(h) = &self.home {

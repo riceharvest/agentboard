@@ -1,4 +1,4 @@
-//! Background threads: the snapshot poller, the system/GPU/panel readers and one-shot action runners.
+//! Background threads: the snapshot poller, system readers, detail fetcher, and one-shot action runners.
 //! The UI thread never waits on a subprocess; everything comes back as a `Msg`.
 use crate::ab::{self, Ab};
 use crate::config::Config;
@@ -18,8 +18,8 @@ pub enum Msg {
 
 pub enum PollCmd {
     Refresh,
-    /// Follow this board only (None = every board).
-    Board(Option<String>),
+    /// Follow this project only (None = every project).
+    Project(Option<String>),
     /// Include the live tail of this run in the snapshot.
     Tail(Option<i64>),
     Stop,
@@ -27,18 +27,25 @@ pub enum PollCmd {
 
 pub fn spawn_poller(ab: Ab, cfg: Config, tx: Sender<Msg>, rx: Receiver<PollCmd>) {
     std::thread::spawn(move || {
-        let mut board: Option<String> = None;
+        let mut project: Option<String> = None;
         let mut tail: Option<i64> = None;
         let mut cursor: Option<i64> = None;
         loop {
             let started = Instant::now();
-            let mut args: Vec<String> = vec![];
-            if let Some(b) = &board {
-                args.extend(["-B".into(), b.clone()]);
+            let mut args: Vec<String> = vec!["--json".into()];
+            if let Some(p) = &project {
+                args.extend(["-p".into(), p.clone()]);
             }
-            args.extend(["snapshot".into(), "--json".into(), "--closed".into(), cfg.closed.to_string()]);
-            // first call seeds the feed with the latest events, later calls only ask for what is new
-            args.extend(["--events-after".into(), cursor.unwrap_or(0).to_string(), "--events-limit".into(), "200".into()]);
+            args.extend([
+                "sys".into(),
+                "snapshot".into(),
+                "--closed".into(),
+                cfg.closed.to_string(),
+                "--events-after".into(),
+                cursor.unwrap_or(0).to_string(),
+                "--events-limit".into(),
+                "200".into(),
+            ]);
             if let Some(r) = tail {
                 args.extend(["--tail".into(), format!("{r}:{}", cfg.tail_bytes)]);
             }
@@ -58,12 +65,11 @@ pub fn spawn_poller(ab: Ab, cfg: Config, tx: Sender<Msg>, rx: Receiver<PollCmd>)
                     let _ = tx.send(Msg::SnapshotErr(e));
                 }
             }
-            // wait for the next tick, or a command that wakes us early
             let wait = Duration::from_millis(cfg.poll_ms).saturating_sub(started.elapsed()).max(Duration::from_millis(50));
             match rx.recv_timeout(wait) {
                 Ok(PollCmd::Refresh) | Err(RecvTimeoutError::Timeout) => {}
-                Ok(PollCmd::Board(b)) => {
-                    board = b;
+                Ok(PollCmd::Project(p)) => {
+                    project = p;
                     cursor = None;
                 }
                 Ok(PollCmd::Tail(t)) => tail = t,
@@ -73,16 +79,17 @@ pub fn spawn_poller(ab: Ab, cfg: Config, tx: Sender<Msg>, rx: Receiver<PollCmd>)
     });
 }
 
-/// `ab show ID --json` for the card screen.
-pub fn fetch_detail(ab: Ab, id: String, board: Option<String>, tx: Sender<Msg>) {
+/// `ab --json task show ID` for optional card detail enrichment.
+pub fn fetch_detail(ab: Ab, id: String, project: Option<String>, tx: Sender<Msg>) {
     std::thread::spawn(move || {
-        let mut args: Vec<String> = vec![];
-        if let Some(b) = board {
-            args.extend(["-B".into(), b]);
+        let mut args: Vec<String> = vec!["--json".into()];
+        if let Some(p) = project {
+            args.extend(["-p".into(), p]);
         }
-        args.extend(["show".into(), id.clone(), "--json".into()]);
-        let r =
-            ab.run(&args, Duration::from_secs(15)).and_then(|t| serde_json::from_str::<Detail>(&t).map(Box::new).map_err(|e| format!("bad show json: {e}")));
+        args.extend(["task".into(), "show".into(), id.clone()]);
+        let r = ab
+            .run(&args, Duration::from_secs(15))
+            .and_then(|t| serde_json::from_str::<Detail>(&t).map(Box::new).map_err(|e| format!("bad show json: {e}")));
         let _ = tx.send(Msg::Detail(id, r));
     });
 }
@@ -114,7 +121,6 @@ fn ram_text(cmd: &Option<String>, gate: bool) -> String {
     };
     match text {
         Some(t) if !t.trim().is_empty() => {
-            // keep the lines that carry the numbers: "free RAM ..." and "room for heavy work ..."
             let mut keep: Vec<&str> = t.lines().filter(|l| l.starts_with("free RAM") || l.starts_with("room for") || l.starts_with("must stay")).collect();
             if keep.is_empty() {
                 keep = t.lines().take(2).collect();
@@ -165,7 +171,6 @@ pub fn spawn_sys(cfg: Config, tx: Sender<Msg>) {
     }
 }
 
-/// "NVIDIA GeForce RTX 3060, 2, 1153, 12288" (name, util %, used MiB, total MiB) -> "NVIDIA GeForce RTX 3060 2% 1.1/12.0 GiB".
 pub fn fmt_nvidia(line: &str) -> String {
     let f: Vec<&str> = line.split(',').map(str::trim).collect();
     if let [name, util, used, total] = f[..] {

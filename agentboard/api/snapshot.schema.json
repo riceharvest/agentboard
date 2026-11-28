@@ -1,0 +1,214 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/riceharvest/agentboard/agentboard/api/snapshot.schema.json",
+  "title": "agentboard v2 snapshot",
+  "description": "Output of `ab --json sys snapshot` and `GET /api/snapshot`.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "ts",
+    "runner",
+    "projects",
+    "goals",
+    "tasks",
+    "messages",
+    "routes",
+    "usage",
+    "resources",
+    "events",
+    "events_cursor",
+    "tail"
+  ],
+  "properties": {
+    "schema_version": {"type": "integer", "const": 2},
+    "ts": {"type": "number"},
+    "runner": {
+      "type": "object",
+      "required": ["running", "state", "pid", "slots", "active", "paused", "draining", "free_gib", "heartbeat_age_s", "stale", "children", "jobs"],
+      "properties": {
+        "running": {"type": "boolean"},
+        "state": {"type": "string"},
+        "pid": {"type": ["integer", "null"]},
+        "slots": {"type": "integer"},
+        "active": {"type": "integer"},
+        "paused": {"type": "boolean"},
+        "draining": {"type": "boolean"},
+        "free_gib": {"type": ["number", "null"]},
+        "heartbeat_age_s": {"type": ["number", "null"]},
+        "stale": {"type": "boolean"},
+        "children": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["run_id", "task_id", "project", "scope", "title", "harness", "model", "bucket", "pid", "started_at", "elapsed_s", "stall"],
+            "properties": {
+              "run_id": {"type": "integer"},
+              "task_id": {"type": ["string", "null"]},
+              "project": {"type": ["string", "null"]},
+              "scope": {"type": "string"},
+              "title": {"type": "string"},
+              "harness": {"type": "string"},
+              "model": {"type": ["string", "null"]},
+              "bucket": {"type": ["string", "null"]},
+              "pid": {"type": ["integer", "null"]},
+              "started_at": {"type": "number"},
+              "elapsed_s": {"type": "number"},
+              "stall": {"type": ["string", "null"]}
+            }
+          }
+        },
+        "jobs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["task_id", "project", "title", "park"],
+            "properties": {
+              "task_id": {"type": "string"},
+              "project": {"type": "string"},
+              "title": {"type": "string"},
+              "park": {"type": "object"}
+            }
+          }
+        }
+      }
+    },
+    "projects": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "workdir", "description", "autonomy", "cost_mode", "budget_usd", "max_slots", "paused", "goals_active", "tasks_open", "tasks_claimed", "tasks_done", "tasks_dead"],
+        "properties": {
+          "name": {"type": "string"},
+          "workdir": {"type": "string"},
+          "description": {"type": "string"},
+          "autonomy": {"type": "string"},
+          "cost_mode": {"type": "string"},
+          "budget_usd": {"type": ["number", "null"]},
+          "max_slots": {"type": ["integer", "null"]},
+          "paused": {"type": "boolean"},
+          "goals_active": {"type": "integer"},
+          "tasks_open": {"type": "integer"},
+          "tasks_claimed": {"type": "integer"},
+          "tasks_done": {"type": "integer"},
+          "tasks_dead": {"type": "integer"}
+        }
+      }
+    },
+    "goals": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "project", "title", "brief", "status", "priority", "summary", "tasks_total", "tasks_done", "tasks_open", "tasks_claimed", "tasks_dead", "created_at", "updated_at"],
+        "properties": {
+          "id": {"type": "string"},
+          "project": {"type": "string"},
+          "title": {"type": "string"},
+          "brief": {"type": "string"},
+          "status": {"type": "string"},
+          "priority": {"type": "integer"},
+          "summary": {"type": "string"},
+          "tasks_total": {"type": "integer"},
+          "tasks_done": {"type": "integer"},
+          "tasks_open": {"type": "integer"},
+          "tasks_claimed": {"type": "integer"},
+          "tasks_dead": {"type": "integer"},
+          "created_at": {"type": "number"},
+          "updated_at": {"type": "number"}
+        }
+      }
+    },
+    "tasks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "project", "goal_id", "key", "kind", "type", "complexity", "title", "body", "status", "state", "runnable", "hold_reason", "priority", "route_pin", "workdir", "worktree_branch", "cmd", "verify", "resources", "attempts", "max_attempts", "owner", "not_before", "park", "deps", "result", "outcome_tag", "labels", "runs_count", "created_at", "updated_at"],
+        "properties": {
+          "id": {"type": "string"},
+          "project": {"type": "string"},
+          "goal_id": {"type": ["string", "null"]},
+          "key": {"type": ["string", "null"]},
+          "kind": {"type": "string"},
+          "type": {"type": "string"},
+          "complexity": {"type": "string"},
+          "title": {"type": "string"},
+          "body": {"type": "string"},
+          "status": {"type": "string"},
+          "state": {"type": "string"},
+          "runnable": {"type": "boolean"},
+          "hold_reason": {"type": ["string", "null"]},
+          "priority": {"type": "integer"},
+          "route_pin": {"type": ["string", "null"]},
+          "workdir": {"type": ["string", "null"]},
+          "worktree_branch": {"type": ["string", "null"]},
+          "cmd": {"type": ["string", "null"]},
+          "verify": {"type": ["string", "null"]},
+          "resources": {"type": "array", "items": {"type": "string"}},
+          "attempts": {"type": "integer"},
+          "max_attempts": {"type": "integer"},
+          "owner": {"type": ["string", "null"]},
+          "not_before": {"type": ["number", "null"]},
+          "park": {"type": ["object", "null"]},
+          "deps": {"type": "array", "items": {"type": "string"}},
+          "result": {"type": ["string", "null"]},
+          "outcome_tag": {"type": ["string", "null"]},
+          "labels": {"type": "object"},
+          "runs_count": {"type": "integer"},
+          "created_at": {"type": "number"},
+          "updated_at": {"type": "number"}
+        }
+      }
+    },
+    "messages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "scope", "role", "author", "body", "ts"],
+        "properties": {
+          "id": {"type": "integer"},
+          "scope": {"type": "string"},
+          "role": {"type": "string"},
+          "author": {"type": "string"},
+          "body": {"type": "string"},
+          "ts": {"type": "number"}
+        }
+      }
+    },
+    "routes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["route_key", "harness", "model", "bucket", "tier_hint", "cost_rank", "enabled", "health_state", "cooldown_until", "cooldown_reason", "stats"],
+        "properties": {
+          "route_key": {"type": "string"},
+          "harness": {"type": "string"},
+          "model": {"type": "string"},
+          "bucket": {"type": "string"},
+          "tier_hint": {"type": "string"},
+          "cost_rank": {"type": "integer"},
+          "enabled": {"type": "boolean"},
+          "health_state": {"type": "string"},
+          "cooldown_until": {"type": ["number", "null"]},
+          "cooldown_reason": {"type": ["string", "null"]},
+          "stats": {"type": "object"}
+        }
+      }
+    },
+    "usage": {"type": "object"},
+    "resources": {"type": "array"},
+    "events": {"type": "array"},
+    "events_cursor": {"type": "integer"},
+    "tail": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "required": ["run_id", "text"],
+          "properties": {
+            "run_id": {"type": "integer"},
+            "text": {"type": "string"}
+          }
+        }
+      ]
+    }
+  }
+}

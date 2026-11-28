@@ -1,6 +1,21 @@
 # Changelog
 
-## Unreleased
+## 2.0.0
+
+Clean architectural v2 release centered on a built-in autonomous **Overseer**, an **adaptive cost/quality router**, modular **12-harness adapters**, and a **unified CLI/MCP/Web/TUI surface** with zero external Python dependencies.
+
+### Highlights
+- **Core & Storage (`agentboard/core/`):** Redesigned 10-table SQLite WAL schema at `$AB_HOME/agentboard.sqlite` (`projects`, `goals`, `tasks`, `deps`, `messages`, `runs`, `routes`, `usage`, `events`, `kv`), typed config split into 13 essential keys + advanced overrides, dataclass domain models, and untrusted invisible-Unicode / worker-env hygiene.
+- **Built-In Overseer (`agentboard/overseer/`):** Swarm-style coordinator with zero-token wake classification (`ignore | routine | strong`), compact live markdown/structured digest with wave/critical-path bounds, persistent decision journal (`_overseer_journal`), and `ab goal` / `ab chat` turn execution (`autonomous | balanced | supervised`).
+- **Adaptive Router (`agentboard/routing/`):** Replaces manual static tiers with rolling reliability and cost-per-accepted routing across `eco` (70%), `balanced` (85%), and `quality` (92%) floors, bounded exploration, automatic +1 rung retry escalation, circuit-breaking for degraded routes, cross-family review guards, local session quota harvesting, AIMD pacing, outcome ledgers, and auto-mined compact priors.
+- **Modular Harnesses (`agentboard/harnesses/`):** Split all 12 CLI adapters (`claude`, `codex`, `hermes`, `agy`, `gemini`, `opencode`, `pi`, `kimi`, `deepseek`, `cursor`, `cline`, `openhands`) into dedicated modules, preserving transcript/log stall probes, Hermes isolated profile homes and stdlib WS-RPC session interrupts, managed local OpenAI-compatible endpoint lifecycle (`Lifecycle`), and `discover_routes()` auto-discovery.
+- **Hardened Runtime (`agentboard/runtime/`):** Single-instance daemon with pre-launch resource/flock holding (eliminating park-loop churn), automatic git worktree isolation/merge/pruning, deterministic `--verify` done gate, and built-in zero-token `selfheal_tick()`.
+- **Portable Packs & Cache-Stable Prompts (`agentboard/packs/`, `agentboard/prompts/`):** Built-in generic task types (`plan`, `code`, `research`, `review`, `release`, `cmd`), portable `.ab/pack.toml` + `templates/` + `hooks/` loader (stdlib `tomllib` + Python 3.10 fallback), and single cache-stable layered prompt composer.
+- **Unified API, MCP, Web UI & Upgraded TUI (`agentboard/api/`, `agentboard/web/`, `tui/`):** Authoritative `CommandSpec` registry generating both the 2-tier CLI (`init`, `up`, `down`, `goal`, `chat`, `status`, `projects`, `tui`, `web`, `mcp`, `import-v1`, plus `task`, `route`, `sys`) and the stdio MCP server; fast read-only `take_snapshot`; zero-dep `ThreadingHTTPServer` + SSE Web UI; upgraded Rust `ab-tui` opening on Overseer Chat & Goals; and `ab import-v1` for migrating active v1 projects/tasks.
+
+---
+
+## 1.x (Archived — see git tag `v1-archive`)
 
 - `ab waves` (+ MCP `ab_waves`): dependency waves, critical path, parallelism (total work / critical path) and the resource-pool wall lower bound for the unfinished cards; durations from label `est_s`, else historic run time of finished cards. `agentboard/waves.py`, `tests/test_waves.py`. No runner change.
 - `--replace` repoints dependents: cards that waited on the superseded card now wait on its replacement (before, they waited on a cancelled card forever); a repoint that would close a cycle is skipped. Event `deps_repointed`. `tests/test_replace_repoint.py`.

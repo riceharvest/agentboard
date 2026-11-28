@@ -168,8 +168,31 @@ def _chat_repl(args_dict: dict[str, Any], *, home: str | None, actor: str, proje
             print(f"[sent #{res['message']['id']} -> {res['message']['scope']}]")
 
 
+# v1 worker verbs (`ab done ID "..."`) map onto `ab task <verb>`; imported
+# task bodies and existing worker prompts still use the short form.
+_TASK_VERB_ALIASES = frozenset({"done", "fail", "note", "defer", "park", "release", "show", "claim", "retry"})
+_GLOBAL_VALUE_FLAGS = frozenset({"-p", "--project", "--as", "--home"})
+
+
+def _expand_task_aliases(argv: list[str]) -> list[str]:
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in _GLOBAL_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        if tok in _TASK_VERB_ALIASES:
+            return argv[:i] + ["task"] + argv[i:]
+        return argv
+    return argv
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    argv = _expand_task_aliases(list(sys.argv[1:] if argv is None else argv))
     try:
         ns = parser.parse_args(argv)
     except SystemExit as exc:

@@ -143,6 +143,7 @@
           "cmd": {"type": ["string", "null"]},
           "verify": {"type": ["string", "null"]},
           "resources": {"type": "array", "items": {"type": "string"}},
+          "recur_every": {"type": ["string", "null"]},
           "attempts": {"type": "integer"},
           "max_attempts": {"type": "integer"},
           "owner": {"type": ["string", "null"]},
@@ -195,6 +196,7 @@
     },
     "usage": {"type": "object"},
     "resources": {"type": "array"},
+    "inbox": {"type": "array"},
     "events": {"type": "array"},
     "events_cursor": {"type": "integer"},
     "tail": {

@@ -25,6 +25,7 @@ class Pack:
     task_types: dict[str, dict[str, Any]] = field(default_factory=dict)
     templates: dict[str, str] = field(default_factory=dict)
     hooks: dict[str, Path] = field(default_factory=dict)
+    proactive: list[dict[str, Any]] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -339,6 +340,13 @@ def load_pack(
             if hook.is_file():
                 hooks[hook.stem] = hook
 
+    raw_proactive = data.get("proactive", [])
+    proactive_rules: list[dict[str, Any]] = (
+        [dict(item) for item in raw_proactive if isinstance(item, dict)]
+        if isinstance(raw_proactive, list)
+        else []
+    )
+
     return Pack(
         name=name,
         version=version,
@@ -349,6 +357,7 @@ def load_pack(
         task_types=dict(task_types),
         templates=templates,
         hooks=hooks,
+        proactive=proactive_rules,
         metadata=data,
     )
 

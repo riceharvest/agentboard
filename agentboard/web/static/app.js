@@ -463,7 +463,7 @@
   }
 
   // ------------------------------------------------------------------ View 1: Overseer
-  const SILENT_MSG_RE = /^\s*(?:\*{1,2}|`)?(?:\[\s*SILENT\s*\]|SILENT\s*:|NO_REPLY\b|HEARTBEAT_OK\b)/i;
+  const SILENT_MSG_RE = /^\s*(?:\*{1,2}|`)?(?:\[\s*(?:SILENT|SLENT|SILEN)\s*\]?|SILENT\s*:|NO_REPLY\b|HEARTBEAT_OK\b)/i;
 
   function isVisibleChatMessage(m) {
     const scope = String(m.scope || "");
@@ -556,6 +556,64 @@
 
     const pauseBtn = document.getElementById("btnChatPause");
     pauseBtn.innerHTML = `${ico(r.paused ? "play" : "pause")}<span>${r.paused ? "Resume" : "Pause"}</span>`;
+
+    // Action Inbox / Proposal Approval Cards
+    const inboxEl = document.getElementById("inboxStrip");
+    if (inboxEl) {
+      const inboxItems = (snap.inbox || []).filter((it) => {
+        if (!["approval", "edit_approval", "repeat_paused"].includes(it.kind)) return false;
+        if (state.selectedProject && it.project !== state.selectedProject) return false;
+        return true;
+      });
+      if (!inboxItems.length) {
+        inboxEl.classList.add("hidden");
+        inboxEl.innerHTML = "";
+      } else {
+        inboxEl.classList.remove("hidden");
+        inboxEl.innerHTML = `
+          <div class="inbox-head">
+            <span class="badge amber">${inboxItems.length} pending ${inboxItems.length === 1 ? "decision" : "decisions"}</span>
+            <span class="meta-tag">Approve or deny proposed tasks &amp; edits before they run</span>
+          </div>
+          <div class="inbox-cards">
+            ${inboxItems.map((it) => {
+              const isEdit = it.kind === "edit_approval";
+              const isRepeat = it.kind === "repeat_paused";
+              const kindLabel = isEdit ? "Change this task?" : isRepeat ? "Recurring task paused" : "Schedule / run this task?";
+              const metaBits = [];
+              if (it.project) metaBits.push(it.project);
+              if (it.recur_every) metaBits.push(`every ${it.recur_every}`);
+              if (it.max_runs) metaBits.push(`max ${it.max_runs} runs`);
+              if (it.watch_cmd) metaBits.push(`watch: ${String(it.watch_cmd).slice(0, 40)}`);
+              let diffHtml = "";
+              if (isEdit && it.changes && typeof it.changes === "object") {
+                const rows = Object.entries(it.changes).map(([field, ch]) =>
+                  `<div class="inbox-diff-row"><span class="mono">${esc(field)}</span>: <span class="diff-old">${esc(JSON.stringify(ch.old))}</span> → <span class="diff-new">${esc(JSON.stringify(ch.new))}</span></div>`
+                ).join("");
+                diffHtml = `<div class="inbox-diff">${rows}</div>`;
+              }
+              return `
+                <div class="inbox-card" data-open-task="${esc(it.id)}">
+                  <div class="inbox-card-top">
+                    <span class="badge ${isEdit ? "indigo" : "amber"}">${kindLabel}</span>
+                    <span class="id-chip">${esc(it.id)}</span>
+                    ${metaBits.length ? `<span class="meta-tag mono">${esc(metaBits.join(" · "))}</span>` : ""}
+                  </div>
+                  <div class="inbox-card-title">${esc(it.title)}</div>
+                  ${it.detail && !isEdit ? `<div class="inbox-card-detail">${esc(it.detail)}</div>` : ""}
+                  ${diffHtml}
+                  <div class="inbox-actions" onclick="event.stopPropagation()">
+                    <button class="btn btn-primary btn-sm" data-inbox-act="approve" data-tid="${esc(it.id)}" type="button">${ico("check")}<span>${isRepeat ? "Resume" : "Approve"}</span></button>
+                    ${!isEdit && !isRepeat ? `<button class="btn btn-secondary btn-sm" data-inbox-act="approve_always" data-tid="${esc(it.id)}" type="button">Always (${esc(it.project)})</button>` : ""}
+                    <button class="btn btn-danger btn-sm" data-inbox-act="deny" data-tid="${esc(it.id)}" type="button">${ico("x")}<span>Deny</span></button>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        `;
+      }
+    }
 
     // Messages: strictly exclude task:* chatter and [SILENT] / empty messages
     const projectGoalScopes = new Set(
@@ -683,8 +741,9 @@
     document.getElementById("boardLanes").innerHTML = lanes.map((lane) => {
       const list = buckets[lane.key];
       const cards = list.map((t) => {
-        const canRetry = t.status === "dead" || !!t.hold_reason || t.status === "cancelled";
-        const canCancel = t.status === "open" || t.status === "claimed";
+        const isApproval = t.status === "open" && ["awaiting_approval", "awaiting_edit_approval", "repeat_output_paused"].includes(t.hold_reason);
+        const canRetry = !isApproval && (t.status === "dead" || !!t.hold_reason || t.status === "cancelled");
+        const canCancel = !isApproval && (t.status === "open" || t.status === "claimed");
         return `
           <div class="task-card" data-open-task="${esc(t.id)}">
             <div class="task-card-top">
@@ -698,11 +757,14 @@
             <div class="task-card-meta">
               ${t.goal_id ? `<span class="badge indigo" title="${esc(goalTitles[t.goal_id] || t.goal_id)}">${esc(t.goal_id)}</span>` : ""}
               ${(t.deps || []).length ? `<span>deps: ${t.deps.length}</span>` : ""}
+              ${t.recur_every ? `<span class="badge cyan mono">↻ ${esc(t.recur_every)}</span>` : ""}
               ${t.route_pin ? `<span class="mono">${esc(t.route_pin)}</span>` : ""}
               ${t.hold_reason ? `<span class="badge amber">${esc(t.hold_reason)}</span>` : ""}
             </div>
-            ${(canRetry || canCancel) ? `
+            ${(isApproval || canRetry || canCancel) ? `
               <div class="task-card-actions" onclick="event.stopPropagation()">
+                ${isApproval ? `<button class="btn-mini" data-task-action="approve" data-tid="${esc(t.id)}" type="button">Approve</button>` : ""}
+                ${isApproval ? `<button class="btn-mini" data-task-action="deny" data-tid="${esc(t.id)}" type="button">Deny</button>` : ""}
                 ${canRetry ? `<button class="btn-mini" data-task-action="retry" data-tid="${esc(t.id)}" type="button">Retry</button>` : ""}
                 ${canCancel ? `<button class="btn-mini" data-task-action="cancel" data-tid="${esc(t.id)}" type="button">Cancel</button>` : ""}
               </div>
@@ -1365,6 +1427,17 @@
 
       ${t.hold_reason ? `<div class="badge rose">Hold: ${esc(t.hold_reason)}</div>` : ""}
 
+      ${t.hold_reason === "awaiting_edit_approval" && t.labels && t.labels.pending_edit && t.labels.pending_edit.changes ? `
+        <div>
+          <div class="drawer-section-title">Proposed Changes (Old → New)</div>
+          <div class="drawer-box inbox-diff">
+            ${Object.entries(t.labels.pending_edit.changes).map(([field, ch]) =>
+              `<div class="inbox-diff-row"><span class="mono">${esc(field)}</span>: <span class="diff-old">${esc(JSON.stringify(ch.old))}</span> → <span class="diff-new">${esc(JSON.stringify(ch.new))}</span></div>`
+            ).join("")}
+          </div>
+        </div>
+      ` : ""}
+
       <div>
         <div class="drawer-section-title">Instructions</div>
         <div class="drawer-box">${renderMarkdown(t.body || "_No instructions provided._")}</div>
@@ -1440,16 +1513,20 @@
       ` : ""}
     `;
 
-    const canRetry = t.status !== "done" && t.status !== "claimed";
+    const isApproval = t.status === "open" && ["awaiting_approval", "awaiting_edit_approval", "repeat_output_paused"].includes(t.hold_reason);
+    const canRetry = !isApproval && t.status !== "done" && t.status !== "claimed";
     const canCancel = t.status === "open" || t.status === "claimed";
     const canDone = t.status !== "done";
     const canMerge = !!t.worktree_branch;
 
     document.getElementById("drawerFooter").innerHTML = `
+      ${isApproval ? `<button class="btn btn-primary btn-sm" data-drawer-act="approve" type="button">${ico("check")}<span>Approve</span></button>` : ""}
+      ${t.hold_reason === "awaiting_approval" ? `<button class="btn btn-secondary btn-sm" data-drawer-act="approve_always" type="button">Always Allow (${esc(t.project)})</button>` : ""}
+      ${isApproval ? `<button class="btn btn-danger btn-sm" data-drawer-act="deny" type="button">${ico("x")}<span>Deny</span></button>` : ""}
       ${canRetry ? `<button class="btn btn-secondary btn-sm" data-drawer-act="retry" type="button">${ico("refresh")}<span>Retry</span></button>` : ""}
       ${canMerge ? `<button class="btn btn-secondary btn-sm" data-drawer-act="merge" type="button">${ico("merge")}<span>Merge Branch</span></button>` : ""}
-      ${canDone ? `<button class="btn btn-primary btn-sm" data-drawer-act="done" type="button">${ico("check")}<span>Mark Done</span></button>` : ""}
-      ${canCancel ? `<button class="btn btn-danger btn-sm" style="margin-left:auto;" data-drawer-act="cancel" type="button">${ico("x")}<span>Cancel</span></button>` : ""}
+      ${canDone && !isApproval ? `<button class="btn btn-primary btn-sm" data-drawer-act="done" type="button">${ico("check")}<span>Mark Done</span></button>` : ""}
+      ${canCancel && !isApproval ? `<button class="btn btn-danger btn-sm" style="margin-left:auto;" data-drawer-act="cancel" type="button">${ico("x")}<span>Cancel</span></button>` : ""}
     `;
   }
 
@@ -1681,6 +1758,19 @@
       runCmd("sys.runner", { action: paused ? "resume" : "pause" }, paused ? "Runner resumed" : "Runner paused");
     });
 
+    document.getElementById("inboxStrip")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-inbox-act]");
+      if (!btn) return;
+      e.stopPropagation();
+      const act = btn.dataset.inboxAct;
+      const tid = btn.dataset.tid;
+      if (act === "approve_always") {
+        doTaskAction("approve", tid, { always: true });
+      } else {
+        doTaskAction(act, tid);
+      }
+    });
+
     document.getElementById("chatLog").addEventListener("click", (e) => {
       const toggleBtn = e.target.closest("[data-toggle-msg]");
       if (!toggleBtn) return;
@@ -1903,7 +1993,12 @@
       }
       const actBtn = e.target.closest("[data-drawer-act]");
       if (actBtn && state.drawerTaskId) {
-        await doTaskAction(actBtn.dataset.drawerAct, state.drawerTaskId);
+        const act = actBtn.dataset.drawerAct;
+        if (act === "approve_always") {
+          await doTaskAction("approve", state.drawerTaskId, { always: true });
+        } else {
+          await doTaskAction(act, state.drawerTaskId);
+        }
         return;
       }
       const runRow = e.target.closest("[data-drawer-run]");

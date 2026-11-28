@@ -5,10 +5,12 @@ import os
 import shutil
 import sqlite3
 import subprocess
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
 from agentboard.core import config, db
+from agentboard.packs import loader as pack_loader
 from agentboard.runtime import resources, worktree
 
 PERIODIC_INTERVAL_S = 15 * 60
@@ -238,6 +240,273 @@ def _detect_and_mark_cycles(conn: sqlite3.Connection, now_ts: float) -> list[lis
     return cycles
 
 
+def _evaluate_pack_proactive(
+    conn: sqlite3.Connection,
+    now_ts: float,
+    log: Callable[[str], None] | None = None,
+) -> list[str]:
+    """Evaluate zero-token `[[proactive]]` rules declared in project packs (`.ab/pack.toml`)."""
+    from agentboard.overseer import notify, proactive
+
+    global_mode = proactive.effective_proactive_mode(conn)
+    if global_mode == "off":
+        return []
+
+    state = db.kv_get(conn, "_proactive_state", {}) or {}
+    if not isinstance(state, dict):
+        state = {}
+    today_key = datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d")
+    created_ids: list[str] = []
+    dirty = False
+
+    for proj in db.list_projects(conn, include_paused=False):
+        if not proj.workdir and not proj.pack_path:
+            continue
+        try:
+            pack = pack_loader.load_pack(proj.pack_path or None, project_workdir=proj.workdir or None)
+        except Exception as exc:
+            if log is not None:
+                log(f"proactive pack load error ({proj.name}): {exc!r}")
+            continue
+        if pack is None or not pack.proactive:
+            continue
+
+        wd = proj.workdir if proj.workdir and Path(proj.workdir).expanduser().is_dir() else str(db.ab_home())
+        for idx, rule in enumerate(pack.proactive):
+            rname = str(rule.get("name") or f"rule-{idx}").strip()
+            if not rname:
+                continue
+            rkey = f"{proj.name}:{rname}"
+            rstate = dict(state.get(rkey) or {})
+
+            every_raw = rule.get("every") or "15m"
+            try:
+                every_s = db.parse_dur(every_raw) or 900.0
+            except ValueError:
+                every_s = 900.0
+            if now_ts - float(rstate.get("last_checked") or 0.0) < every_s:
+                continue
+
+            if rstate.get("day") != today_key:
+                rstate["day"] = today_key
+                rstate["day_count"] = 0
+            max_per_day = int(rule.get("max_runs_per_day") or 0)
+            if max_per_day > 0 and int(rstate.get("day_count") or 0) >= max_per_day:
+                rstate["last_checked"] = now_ts
+                state[rkey] = rstate
+                dirty = True
+                continue
+
+            rstate["last_checked"] = now_ts
+            dirty = True
+
+            watch_cmd = str(rule.get("watch_cmd") or "").strip()
+            watch_mode = str(rule.get("watch_mode") or "change").strip().lower()
+            trigger_out = ""
+            trigger_hash = today_key
+            triggered = True
+
+            if watch_cmd:
+                try:
+                    proc = subprocess.run(
+                        watch_cmd,
+                        shell=True,
+                        cwd=wd,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    rc = int(proc.returncode)
+                    out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()[:4000]
+                except (OSError, subprocess.SubprocessError) as exc:
+                    rc = 127
+                    out = str(exc)[:400]
+
+                if watch_mode == "fail":
+                    triggered = rc != 0
+                    trigger_out = f"watch_cmd exited {rc}:\n{out}".strip()
+                    trigger_hash = proactive.text_fingerprint(f"{rc}:{out}")
+                    if not triggered:
+                        rstate["fail_streak"] = 0
+                        rstate["last_hash"] = None
+                        state[rkey] = rstate
+                        continue
+                    if rstate.get("last_hash") == trigger_hash:
+                        state[rkey] = rstate
+                        continue
+                    rstate["last_hash"] = trigger_hash
+                else:
+                    if rc != 0:
+                        streak = int(rstate.get("fail_streak") or 0) + 1
+                        rstate["fail_streak"] = streak
+                        state[rkey] = rstate
+                        if streak == 1 or streak % 3 == 0:
+                            db.emit_event(
+                                conn,
+                                "selfheal",
+                                "watch_check_failed",
+                                {"rule": rname, "rc": rc, "streak": streak, "error": out[:300]},
+                                project=proj.name,
+                                ts=now_ts,
+                            )
+                        continue
+                    rstate["fail_streak"] = 0
+                    trigger_hash = proactive.text_fingerprint(f"{rc}:{out}")
+                    if rstate.get("last_hash") == trigger_hash:
+                        state[rkey] = rstate
+                        continue
+                    rstate["last_hash"] = trigger_hash
+                    trigger_out = out
+
+            dedup_key = f"proactive:{rname}:{trigger_hash[:10]}"
+            existing = conn.execute(
+                "SELECT id FROM tasks WHERE project=? AND key=? AND status IN ('open', 'claimed') LIMIT 1",
+                (proj.name, dedup_key),
+            ).fetchone()
+            if existing is not None:
+                state[rkey] = rstate
+                continue
+
+            rule_mode = str(rule.get("mode") or "propose").strip().lower()
+            can_auto = (
+                rule_mode == "auto"
+                and global_mode == "auto"
+                and proj.autonomy == "autonomous"
+            )
+            hold = None if can_auto else proactive.HOLD_AWAITING_APPROVAL
+            labels: dict[str, Any] = {"proactive_rule": rname}
+            if trigger_out:
+                labels["watch_output"] = trigger_out[:2000]
+            if not can_auto:
+                labels["proposal"] = proactive.build_proposal_metadata(
+                    actor="pack",
+                    gate_reason=f"pack_proactive:{rname}",
+                    reason=str(rule.get("reason") or f"Triggered by pack proactive rule '{rname}'"),
+                    watch_cmd=watch_cmd or None,
+                )
+
+            task_type = str(rule.get("task_type") or rule.get("type") or "code")
+            complexity = str(rule.get("complexity") or "standard")
+            title = str(rule.get("title") or f"[{rname}] Proactive follow-up")
+            body = str(rule.get("prompt") or rule.get("body") or title)
+            created = db.create_task(
+                conn,
+                proj.name,
+                title,
+                key=dedup_key,
+                type=task_type,
+                complexity=complexity,
+                body=body,
+                runnable=can_auto,
+                hold_reason=hold,
+                verify=rule.get("verify"),
+                cmd=rule.get("cmd"),
+                labels=labels,
+                created_by="overseer",
+            )
+            rstate["day_count"] = int(rstate.get("day_count") or 0) + 1
+            state[rkey] = rstate
+            created_ids.append(created.id)
+            if not can_auto:
+                db.emit_event(
+                    conn,
+                    "selfheal",
+                    "proposal_created",
+                    {"title": created.title, "rule": rname, "gate_reason": f"pack_proactive:{rname}"},
+                    project=proj.name,
+                    task_id=created.id,
+                    ts=now_ts,
+                )
+                notify.notify_if_configured(
+                    conn,
+                    "proposal_created",
+                    f"AgentBoard Proposal ({proj.name})",
+                    f"{created.id}: {created.title}",
+                )
+
+    if dirty:
+        db.kv_set(conn, "_proactive_state", state)
+    return created_ids
+
+
+def _sensor_quota_recovery(conn: sqlite3.Connection, now_ts: float) -> list[str]:
+    """Detect when previously rate-limited/cooled-down routes or buckets recover while tasks wait."""
+    state = db.kv_get(conn, "_sensor_state", {}) or {}
+    if not isinstance(state, dict):
+        state = {}
+    prev_blocked = set(state.get("blocked_routes") or [])
+    cur_blocked: set[str] = set()
+    for r in db.list_routes(conn, enabled_only=True):
+        if r.health_state in ("cooldown", "degraded") or (r.cooldown_until is not None and r.cooldown_until > now_ts):
+            cur_blocked.add(r.route_key)
+
+    recovered = sorted(prev_blocked - cur_blocked)
+    state["blocked_routes"] = sorted(cur_blocked)
+    emitted: list[str] = []
+    if recovered:
+        waiting_row = conn.execute(
+            "SELECT COUNT(*) AS n FROM tasks WHERE status='open' AND (hold_reason IS NOT NULL OR not_before IS NOT NULL)"
+        ).fetchone()
+        if waiting_row and int(waiting_row["n"] or 0) > 0:
+            db.emit_event(
+                conn,
+                "selfheal",
+                "quota_recovered",
+                {"routes": recovered},
+                ts=now_ts,
+            )
+            emitted = recovered
+    db.kv_set(conn, "_sensor_state", state)
+    return emitted
+
+
+def _sensor_recurring_priors(conn: sqlite3.Connection, now_ts: float) -> list[str]:
+    """Emit a one-time `recurring_prior` event when a mined pitfall recurs >= 3 times in a project."""
+    import re as _re
+
+    priors_blob = db.kv_get(conn, "_priors", {}) or {}
+    if not isinstance(priors_blob, dict):
+        return []
+    state = db.kv_get(conn, "_sensor_state", {}) or {}
+    if not isinstance(state, dict):
+        state = {}
+    seen = set(state.get("alerted_priors") or [])
+    emitted: list[str] = []
+    cnt_re = _re.compile(r"\((\d+)x\)\s*$")
+
+    by_key = priors_blob.get("by_key") if isinstance(priors_blob.get("by_key"), dict) else priors_blob
+    if isinstance(by_key, dict):
+        for scope_key, items in by_key.items():
+            if not isinstance(items, list):
+                continue
+            proj = str(scope_key).split(":", 1)[0] if ":" in str(scope_key) else None
+            for pitfall in items:
+                text = str(pitfall or "").strip()
+                m = cnt_re.search(text)
+                if not m or int(m.group(1)) < 3:
+                    continue
+                sig = f"{scope_key}:{cnt_re.sub('', text).strip()[:80]}"
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                emitted.append(sig)
+                db.emit_event(
+                    conn,
+                    "selfheal",
+                    "recurring_prior",
+                    {"scope": scope_key, "pitfall": text[:200], "count": int(m.group(1))},
+                    project=proj,
+                    ts=now_ts,
+                )
+
+    if emitted:
+        state["alerted_priors"] = sorted(seen)[-200:]
+        db.kv_set(conn, "_sensor_state", state)
+    return emitted
+
+
 def selfheal_tick(
     conn: sqlite3.Connection,
     log: Callable[[str], None] | None = None,
@@ -258,6 +527,9 @@ def selfheal_tick(
     pruned_worktrees: list[dict[str, Any]] = []
     route_stats_refreshed = False
     priors_refreshed = False
+    proactive_created: list[str] = []
+    recovered_routes: list[str] = []
+    recurring_priors: list[str] = []
 
     if force or (now_ts - last_periodic >= PERIODIC_INTERVAL_S):
         periodic_ran = True
@@ -278,6 +550,19 @@ def selfheal_tick(
         except Exception as exc:
             if log is not None:
                 log(f"selfheal worktree prune error: {exc!r}")
+        try:
+            proactive_created = _evaluate_pack_proactive(conn, now_ts, log=log)
+        except Exception as exc:
+            if log is not None:
+                log(f"selfheal proactive error: {exc!r}")
+        try:
+            recovered_routes = _sensor_quota_recovery(conn, now_ts)
+        except Exception:
+            pass
+        try:
+            recurring_priors = _sensor_recurring_priors(conn, now_ts)
+        except Exception:
+            pass
         state["periodic_at"] = now_ts
         db.kv_set(conn, "_selfheal", state)
 
@@ -292,4 +577,7 @@ def selfheal_tick(
         "pruned_worktrees": pruned_worktrees,
         "route_stats_refreshed": route_stats_refreshed,
         "priors_refreshed": priors_refreshed,
+        "proactive_created": proactive_created,
+        "recovered_routes": recovered_routes,
+        "recurring_priors": recurring_priors,
     }

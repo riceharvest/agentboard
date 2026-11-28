@@ -291,6 +291,14 @@ impl App {
         self.snap.goals.iter().filter(|g| g.status == "active" || g.status == "blocked").count()
     }
 
+    pub fn pending_approvals_count(&self) -> usize {
+        self.snap
+            .inbox
+            .iter()
+            .filter(|it| matches!(it.kind.as_str(), "approval" | "edit_approval" | "repeat_paused"))
+            .count()
+    }
+
     pub fn active_cooldowns(&self) -> Vec<&RouteInfo> {
         let now = self.now();
         self.snap
@@ -624,6 +632,28 @@ impl App {
         }
     }
 
+    pub fn do_approve(&mut self, always: bool) {
+        if let Some(id) = self.need_card() {
+            let mut args = vec!["task".into(), "approve".into(), id.clone()];
+            if always {
+                args.push("--always".into());
+            }
+            let msg = if always {
+                format!("Approve {} and always allow future proposals in its project?", Self::short(&id))
+            } else {
+                format!("Approve proposal/edit on {}?", Self::short(&id))
+            };
+            self.ask(msg, format!("approve {}", Self::short(&id)), args);
+        }
+    }
+
+    pub fn do_deny(&mut self) {
+        if let Some(id) = self.need_card() {
+            let args = vec!["task".into(), "deny".into(), id.clone()];
+            self.ask(format!("Deny proposal/edit on {} and remember preference?", Self::short(&id)), format!("deny {}", Self::short(&id)), args);
+        }
+    }
+
     pub fn do_kill(&mut self) {
         let run = self.snap.runner.children.get(self.sel.run).map(|c| c.run_id);
         match run {
@@ -749,7 +779,7 @@ impl App {
     }
 
     // ------------------------------------------------------------------ palette
-    pub const COMMANDS: [&'static str; 24] = [
+    pub const COMMANDS: [&'static str; 26] = [
         "overseer",
         "board",
         "running",
@@ -764,6 +794,8 @@ impl App {
         "stop",
         "slots",
         "selfheal",
+        "approve",
+        "deny",
         "retry",
         "cancel",
         "done",
@@ -827,6 +859,8 @@ impl App {
                 _ => self.toast("usage: slots N | slots + | slots -", true),
             },
             "selfheal" => self.act("selfheal", vec!["sys".into(), "selfheal".into()]),
+            "approve" => self.do_approve(rest == "always"),
+            "deny" => self.do_deny(),
             "retry" => self.do_retry(),
             "cancel" => self.do_cancel(),
             "done" => self.do_done(),
@@ -1084,6 +1118,9 @@ impl App {
                     }
                 }
                 'r' => self.do_retry(),
+                'a' => self.do_approve(false),
+                'A' => self.do_approve(true),
+                'X' => self.do_deny(),
                 'x' => self.do_cancel(),
                 'n' => self.do_prompt('n'),
                 'm' => self.do_merge(),

@@ -232,6 +232,10 @@ def _h_status(ctx: CommandContext, args: dict[str, Any]) -> dict[str, Any]:
         "goals": [g for g in snap["goals"] if g["status"] in ("active", "blocked")],
         "running": snap["runner"]["children"],
         "parked_jobs": snap["runner"]["jobs"],
+        "inbox": snap.get("inbox", []),
+        "pending_approvals": [
+            it for it in snap.get("inbox", []) if it.get("kind") in ("approval", "edit_approval")
+        ],
         "blocked_tasks": [
             t for t in snap["tasks"]
             if t["status"] == "dead" or (t["status"] == "open" and t["hold_reason"])
@@ -339,32 +343,108 @@ def _h_import_v1(ctx: CommandContext, args: dict[str, Any]) -> dict[str, Any]:
 
 # ---------------------------------------------------------------- task handlers
 def _h_task_add(ctx: CommandContext, args: dict[str, Any]) -> dict[str, Any]:
+    from agentboard.overseer import notify, proactive
+
     proj = _resolve_project(ctx, args, "default") or "default"
     deps = _split_list(args.get("dep"))
     resources = _split_list(args.get("resource"))
     nb = db.parse_time(args.get("not_before")) if args.get("not_before") else None
+    recur_every = args.get("recur_every")
+    if recur_every:
+        db.parse_dur(recur_every)  # validate syntax before saving or proposing
+    task_type = str(args.get("type") or ("cmd" if args.get("cmd") else "code"))
+    labels: dict[str, Any] = {}
+    if args.get("max_runs") is not None:
+        labels["max_runs"] = int(args["max_runs"])
+    if args.get("ends"):
+        db.parse_time(args["ends"])  # validate syntax
+        labels["ends"] = str(args["ends"])
+    if args.get("watch_cmd"):
+        labels["watch_cmd"] = str(args["watch_cmd"])
+    if args.get("watch_mode"):
+        labels["watch_mode"] = str(args["watch_mode"])
+    if args.get("opportunistic"):
+        labels["opportunistic"] = True
+
+    proj_obj = db.get_project(ctx.conn, proj)
+    wants_approval, gate_reason = proactive.needs_create_approval(
+        ctx.conn,
+        proj_obj,
+        actor=ctx.actor,
+        propose=bool(args.get("propose")),
+        goal_id=args.get("goal"),
+        task_type=task_type,
+        recur_every=recur_every,
+        not_before=nb,
+        watch_cmd=args.get("watch_cmd"),
+    )
+
+    runnable = not bool(args.get("manual"))
+    hold_reason: str | None = None
+    if wants_approval:
+        runnable = False
+        hold_reason = proactive.HOLD_AWAITING_APPROVAL
+        labels["proposal"] = proactive.build_proposal_metadata(
+            actor=ctx.actor,
+            gate_reason=gate_reason,
+            reason=str(args.get("reason") or ""),
+            recur_every=recur_every,
+            not_before=nb,
+            watch_cmd=args.get("watch_cmd"),
+            max_runs=labels.get("max_runs"),
+            ends=labels.get("ends"),
+        )
+
     t = db.create_task(
         ctx.conn,
         proj,
         str(args["title"]),
         goal_id=args.get("goal"),
         key=args.get("key"),
-        type=str(args.get("type") or ("cmd" if args.get("cmd") else "code")),
+        type=task_type,
         complexity=str(args.get("complexity") or "standard"),
         body=str(args.get("body") or ""),
-        runnable=not bool(args.get("manual")),
+        runnable=runnable,
+        hold_reason=hold_reason,
         priority=int(args.get("priority") or 0),
         route_pin=args.get("route_pin"),
         workdir=args.get("workdir"),
         cmd=args.get("cmd"),
         verify=args.get("verify"),
         resources=resources,
-        recur_every=args.get("recur_every"),
+        recur_every=recur_every,
         not_before=nb,
+        labels=labels,
         created_by=ctx.actor,
         deps=deps,
     )
-    return t.to_dict()
+    if wants_approval:
+        db.emit_event(
+            ctx.conn,
+            ctx.actor,
+            "proposal_created",
+            {
+                "title": t.title,
+                "gate_reason": gate_reason,
+                "recur_every": recur_every,
+                "not_before": nb,
+                "watch_cmd": args.get("watch_cmd"),
+            },
+            project=t.project,
+            goal_id=t.goal_id,
+            task_id=t.id,
+        )
+        notify.notify_if_configured(
+            ctx.conn,
+            "proposal_created",
+            f"AgentBoard Proposal ({t.project})",
+            f"{t.id}: {t.title}",
+        )
+    out = t.to_dict()
+    if wants_approval:
+        out["awaiting_approval"] = True
+        out["gate_reason"] = gate_reason
+    return out
 
 
 def _h_task_plan(ctx: CommandContext, args: dict[str, Any]) -> dict[str, Any]:
@@ -573,6 +653,8 @@ def _h_task_release(ctx: CommandContext, args: dict[str, Any]) -> dict[str, Any]
 
 
 def _h_task_edit(ctx: CommandContext, args: dict[str, Any]) -> dict[str, Any]:
+    from agentboard.overseer import notify, proactive
+
     tid = str(args["task_id"])
     t = db.get_task(ctx.conn, tid)
     if t is None:
@@ -581,6 +663,16 @@ def _h_task_edit(ctx: CommandContext, args: dict[str, Any]) -> dict[str, Any]:
     for k in ("title", "body", "type", "complexity", "priority", "route_pin", "workdir", "cmd", "verify", "hold_reason"):
         if args.get(k) is not None:
             updates[k] = args[k]
+    if args.get("recur_every") is not None:
+        rv = str(args["recur_every"]).strip()
+        if rv:
+            db.parse_dur(rv)
+            updates["recur_every"] = rv
+        else:
+            updates["recur_every"] = None
+    if args.get("not_before") is not None:
+        nv = str(args["not_before"]).strip()
+        updates["not_before"] = db.parse_time(nv) if nv else None
     if args.get("runnable") is not None:
         updates["runnable"] = _parse_bool(args["runnable"])
     if args.get("resource") is not None:
@@ -588,7 +680,80 @@ def _h_task_edit(ctx: CommandContext, args: dict[str, Any]) -> dict[str, Any]:
     if args.get("dep") is not None:
         for d in _split_list(args["dep"]):
             db.add_dep(ctx.conn, tid, d)
+
+    label_updates: dict[str, Any] = {}
+    if args.get("max_runs") is not None:
+        mr = int(args["max_runs"])
+        label_updates["max_runs"] = mr if mr > 0 else None
+    if args.get("ends") is not None:
+        ev = str(args["ends"]).strip()
+        if ev:
+            db.parse_time(ev)
+            label_updates["ends"] = ev
+        else:
+            label_updates["ends"] = None
+    if args.get("watch_cmd") is not None:
+        wc = str(args["watch_cmd"]).strip()
+        label_updates["watch_cmd"] = wc if wc else None
+    if args.get("watch_mode") is not None:
+        label_updates["watch_mode"] = str(args["watch_mode"]).strip() or None
+    if args.get("opportunistic") is not None:
+        label_updates["opportunistic"] = _parse_bool(args["opportunistic"])
+
+    changes = proactive.compute_edit_changes(t, updates, label_updates=label_updates)
+    if proactive.needs_edit_approval(ctx.conn, t, changes, actor=ctx.actor):
+        staged = proactive.stage_edit_proposal(
+            ctx.conn,
+            t,
+            updates,
+            changes,
+            label_updates=label_updates,
+            actor=ctx.actor,
+        )
+        notify.notify_if_configured(
+            ctx.conn,
+            "edit_proposed",
+            f"AgentBoard Edit Proposal ({t.project})",
+            f"{t.id}: {t.title}",
+        )
+        out = staged.to_dict()
+        out["awaiting_edit_approval"] = True
+        out["changes"] = changes
+        return out
+
+    if label_updates:
+        merged_labels = dict(t.labels or {})
+        for lk, lv in label_updates.items():
+            if lv is None:
+                merged_labels.pop(lk, None)
+            else:
+                merged_labels[lk] = lv
+        updates["labels"] = merged_labels
     return db.update_task(ctx.conn, tid, **updates).to_dict() if updates else t.to_dict()
+
+
+def _h_task_approve(ctx: CommandContext, args: dict[str, Any]) -> dict[str, Any]:
+    from agentboard.overseer import proactive
+
+    return proactive.approve_task(
+        ctx.conn,
+        str(args["task_id"]),
+        actor=ctx.actor,
+        always=bool(args.get("always")),
+        force=bool(args.get("force")),
+    )
+
+
+def _h_task_deny(ctx: CommandContext, args: dict[str, Any]) -> dict[str, Any]:
+    from agentboard.overseer import proactive
+
+    return proactive.deny_task(
+        ctx.conn,
+        str(args["task_id"]),
+        actor=ctx.actor,
+        reason=str(args.get("why") or ""),
+        remember=not bool(args.get("no_remember")),
+    )
 
 
 def _h_task_retry(ctx: CommandContext, args: dict[str, Any]) -> dict[str, Any]:
@@ -1158,6 +1323,13 @@ COMMANDS: tuple[CommandSpec, ...] = (
             ArgSpec("workdir", ("--workdir", "-w"), help="Override task working directory."),
             ArgSpec("recur_every", ("--recur",), help="Recurrence interval for recurring tasks."),
             ArgSpec("not_before", ("--after",), help="Defer launch until time/duration."),
+            ArgSpec("max_runs", ("--max-runs",), kind="int", help="Maximum runs for a recurring task."),
+            ArgSpec("ends", ("--ends",), help="End time/duration after which a recurring task stops."),
+            ArgSpec("watch_cmd", ("--watch-cmd",), help="Zero-token shell probe run before launching a recurring task (skips run when unchanged)."),
+            ArgSpec("watch_mode", ("--watch-mode",), choices=("change", "fail"), help="Trigger mode for --watch-cmd: 'change' (default) or 'fail' (non-zero exit triggers)."),
+            ArgSpec("opportunistic", ("--opportunistic",), kind="bool", default=False, help="Run only when slots and RAM have idle headroom."),
+            ArgSpec("propose", ("--propose",), kind="bool", default=False, help="Hold task behind a user approval card before running."),
+            ArgSpec("reason", ("--reason",), help="Short rationale displayed on a proposal approval card."),
             ArgSpec("manual", ("--manual",), kind="bool", default=False, help="Create with runnable=false."),
         ),
     ),
@@ -1254,8 +1426,31 @@ COMMANDS: tuple[CommandSpec, ...] = (
             ArgSpec("verify", ("--verify",), help="New verify command."),
             ArgSpec("hold_reason", ("--hold-reason",), help="Set or clear hold reason."),
             ArgSpec("runnable", ("--runnable",), help="Set runnable true|false."),
+            ArgSpec("recur_every", ("--recur",), help="Set or clear recurrence interval."),
+            ArgSpec("not_before", ("--after",), help="Set or clear deferred launch time/duration."),
+            ArgSpec("max_runs", ("--max-runs",), kind="int", help="Set or clear max runs for recurring task (0 clears)."),
+            ArgSpec("ends", ("--ends",), help="Set or clear recurrence end time."),
+            ArgSpec("watch_cmd", ("--watch-cmd",), help="Set or clear zero-token watch command."),
+            ArgSpec("watch_mode", ("--watch-mode",), choices=("change", "fail"), help="Watch trigger mode ('change' | 'fail')."),
+            ArgSpec("opportunistic", ("--opportunistic",), help="Set opportunistic idle-capacity scheduling true|false."),
             ArgSpec("resource", ("--resource",), kind="list", help="Replace required resources."),
             ArgSpec("dep", ("--dep",), kind="list", help="Add dependency task ID(s)."),
+        ),
+    ),
+    CommandSpec(
+        "task.approve", "task", "approve", "Approve a proposed task or staged edit so it can run.", _h_task_approve,
+        args=(
+            ArgSpec("task_id", positional=True, required=True, help="Task ID."),
+            ArgSpec("always", ("--always",), kind="bool", default=False, help="Auto-approve future proactive creations in this project (never covers edits)."),
+            ArgSpec("force", ("--force",), kind="bool", default=False, help="Approve even if a one-shot --after timestamp already passed."),
+        ),
+    ),
+    CommandSpec(
+        "task.deny", "task", "deny", "Decline a proposed task or staged edit and remember the preference.", _h_task_deny,
+        args=(
+            ArgSpec("task_id", positional=True, required=True, help="Task ID."),
+            ArgSpec("why", ("--why",), help="Optional reason recorded so the Overseer avoids similar proposals."),
+            ArgSpec("no_remember", ("--no-remember",), kind="bool", default=False, help="Do not record a negative preference in Overseer memory."),
         ),
     ),
     CommandSpec(

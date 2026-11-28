@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .db import kv_delete, kv_get, kv_set, parse_dur
-from .models import AUTONOMY_MODES, COST_MODES
+from .models import AUTONOMY_MODES, COST_MODES, PROACTIVE_MODES
 
 CFG_PREFIX = "cfg:"
 
@@ -29,6 +29,11 @@ KEY_SPECS: dict[str, ConfigSpec] = {
         "str", "essential", "autonomous",
         "Default Overseer autonomy level.",
         choices=AUTONOMY_MODES,
+    ),
+    "proactive": ConfigSpec(
+        "str", "essential", "propose",
+        "Overseer proactivity mode (off | propose | auto).",
+        choices=PROACTIVE_MODES,
     ),
     "cost_mode": ConfigSpec(
         "str", "essential", "balanced",
@@ -58,6 +63,9 @@ KEY_SPECS: dict[str, ConfigSpec] = {
     "backoff": ConfigSpec("dur", "advanced", "2m", "Base retry backoff multiplied by attempt number."),
     "verify_timeout": ConfigSpec("dur", "advanced", "10m", "Timeout for deterministic --verify commands."),
     "verify_rounds": ConfigSpec("int", "advanced", 2, "Maximum verification failure rounds before marking a task dead."),
+    "repeat_pause_runs": ConfigSpec("int", "advanced", 3, "Auto-pause recurring tasks producing identical output this many consecutive runs (0 = off)."),
+    "notify_cmd": ConfigSpec("str", "advanced", "", "Optional alert delivery: '' (off), 'desktop' (notify-send), or shell command using {title}/{body}/{level}."),
+    "quiet_hours": ConfigSpec("str", "advanced", "", "Quiet hours window for notifications, e.g. '23:00-08:00'."),
     "cooldown_limit": ConfigSpec("dur", "advanced", "30m", "Default route cooldown after rate-limit errors without a reset hint."),
     "cooldown_unavailable": ConfigSpec("dur", "advanced", "5m", "Default route cooldown when a harness/endpoint is unavailable."),
     "cooldown_auth": ConfigSpec("dur", "advanced", "6h", "Default route cooldown after authentication errors."),

@@ -11,7 +11,7 @@ from agentboard.core import db
 from .commands import COMMANDS, ArgSpec, CommandSpec, dispatch_command
 
 _GROUP_HELP = {
-    "task": "Task DAG operations (add, plan, ls, show, claim, note, done, fail, park, defer, release, edit, retry, cancel, merge, waves)",
+    "task": "Task DAG operations (add, plan, ls, show, claim, note, done, fail, park, defer, release, edit, approve, deny, retry, cancel, merge, waves)",
     "route": "Adaptive route & quota controls (ls, check, add, rm, enable, disable, caps, limits, usage, outcomes, endpoints)",
     "sys": "System diagnostics & configuration (runner, config, priors, selfheal, worktrees, packs, snapshot, whoami, version)",
 }
@@ -121,6 +121,9 @@ def _format_human(spec: CommandSpec, result: Any) -> str:
             lines.append(f"  Goal {g['id']} [{g['project']}] ({g['tasks_done']}/{g['tasks_total']}): {g['title']}")
         for c in result.get("running", []):
             lines.append(f"  Running #{c['run_id']} {c.get('task_id') or '-'} [{c.get('harness')}:{c.get('model')}] ({c.get('elapsed_s')}s): {c.get('title')}")
+        for p in result.get("pending_approvals", []):
+            kind_lbl = "Edit approval" if p.get("kind") == "edit_approval" else "Proposal"
+            lines.append(f"  {kind_lbl} {p['id']} [{p['project']}]: {p['title']} — {p.get('detail', '')[:100]}")
         for b in result.get("blocked_tasks", []):
             lines.append(f"  Blocked {b['id']} ({b['status']}): {b['title']} [{b.get('hold_reason') or b.get('outcome_tag') or ''}]")
         return "\n".join(lines)
@@ -170,7 +173,7 @@ def _chat_repl(args_dict: dict[str, Any], *, home: str | None, actor: str, proje
 
 # v1 worker verbs (`ab done ID "..."`) map onto `ab task <verb>`; imported
 # task bodies and existing worker prompts still use the short form.
-_TASK_VERB_ALIASES = frozenset({"done", "fail", "note", "defer", "park", "release", "show", "claim", "retry"})
+_TASK_VERB_ALIASES = frozenset({"done", "fail", "note", "defer", "park", "release", "show", "claim", "retry", "approve", "deny"})
 _GLOBAL_VALUE_FLAGS = frozenset({"-p", "--project", "--as", "--home"})
 
 

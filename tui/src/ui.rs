@@ -288,8 +288,11 @@ fn tabs(app: &mut App, f: &mut Frame, area: Rect) {
     let mut x = area.x;
     let active_goals = app.active_goals_count();
     let running = app.running_children();
+    let approvals = app.pending_approvals_count();
     for (i, s) in Screen::ALL.iter().enumerate() {
         let badge = match s {
+            Screen::Overseer if active_goals > 0 && approvals > 0 => format!(" ({active_goals} · {approvals}!)"),
+            Screen::Overseer if approvals > 0 => format!(" ({approvals}!)"),
             Screen::Overseer if active_goals > 0 => format!(" ({active_goals})"),
             Screen::Running if running > 0 => format!(" ({running})"),
             _ => String::new(),
@@ -313,8 +316,8 @@ fn tabs(app: &mut App, f: &mut Frame, area: Rect) {
 fn hints(app: &App) -> &'static str {
     match app.screen {
         Screen::Overseer => "↑↓ select project/goal · i/Enter chat with Overseer · g new goal · b cycle project · : palette · ? help",
-        Screen::Board if app.card.is_some() => "↑↓ scroll · Esc close detail · r retry · x cancel · n note · m merge · D done · P prio · E edit",
-        Screen::Board => "↑↓ ←→ move · Enter detail · b project · r retry · x cancel · n note · m merge · / filter · : palette · ? help",
+        Screen::Board if app.card.is_some() => "↑↓ scroll · Esc close detail · a approve · X deny · r retry · x cancel · n note · m merge · D done",
+        Screen::Board => "↑↓ ←→ move · Enter detail · a approve · X deny · r retry · x cancel · n note · m merge · / filter · ? help",
         Screen::Running => "↑↓ select run · Enter task detail · K kill run · x cancel task · n note · ? help",
         Screen::Routes => "↑↓ select route · Enter/t enable or disable route · b project · ? help",
         Screen::Ops => "←→ pane · ↑↓ select · Enter toggle project/open · p pause/resume · d drain · R reload · S stop · +/- slots · h self-heal",
@@ -555,6 +558,15 @@ fn task_line(t: &Task, w: usize, selected: bool, focused: bool) -> Line<'static>
 fn second_line(app: &App, t: &Task) -> Option<String> {
     let st = t.effective_state();
     if let Some(reason) = t.hold_reason.as_deref().filter(|s| !s.is_empty()) {
+        if reason == "awaiting_approval" {
+            return Some("  ? awaiting approval (a approve · X deny)".into());
+        }
+        if reason == "awaiting_edit_approval" {
+            return Some("  ? pending edit (a approve · X deny)".into());
+        }
+        if reason == "repeat_output_paused" {
+            return Some("  ⏸ repeat output paused (a resume · X deny)".into());
+        }
         return Some(format!("  ⏸ {reason}"));
     }
     if st == "waiting" {
@@ -1042,7 +1054,7 @@ fn overlays(app: &mut App, f: &mut Frame, area: Rect) {
                 ("Tab / Shift-Tab, 1-5", "switch tab (Overseer, Board, Running, Routes, Ops)"),
                 ("↑↓ ←→  or  j k h l", "move selection; g / G top / bottom"),
                 ("Overseer tab", "i / Enter chat with Overseer · g create new Goal"),
-                ("Board tab", "Enter task detail · r retry · x cancel · n note · m merge · D done · P prio"),
+                ("Board tab", "Enter task detail · a approve · A always · X deny · r retry · x cancel · n note · m merge"),
                 ("Running tab", "Enter task detail · K kill run · x cancel task"),
                 ("Routes tab", "Enter / t toggle route enabled/disabled"),
                 ("Ops tab", "p pause·resume  d drain  R reload  S stop  +/- slots  h self-heal"),

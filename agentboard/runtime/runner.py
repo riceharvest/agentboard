@@ -1185,6 +1185,117 @@ class Runner:
             return r, None
         return None, "no healthy route available"
 
+    def _check_watch_gate(self, task: Task, workdir: str) -> bool:
+        """Run a task's zero-token `labels.watch_cmd` probe before launching an agent/cmd run.
+
+        Returns True when the task should proceed to launch, False when skipped (unchanged or probe failed).
+        """
+        labels = dict(task.labels or {})
+        watch_cmd = str(labels.get("watch_cmd") or "").strip()
+        if not watch_cmd:
+            return True
+
+        from agentboard.overseer import notify, proactive
+
+        now_ts = db.now()
+        watch_mode = str(labels.get("watch_mode") or "change").strip().lower()
+        try:
+            every_s = db.parse_dur(task.recur_every) if task.recur_every else None
+        except ValueError:
+            every_s = None
+        rearm_s = float(every_s) if every_s and every_s > 0 else 300.0
+        wd = workdir if workdir and Path(workdir).is_dir() else str(db.ab_home())
+
+        try:
+            proc = subprocess.run(
+                watch_cmd,
+                shell=True,
+                cwd=wd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            rc = int(proc.returncode)
+            out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()[:4000]
+        except (OSError, subprocess.SubprocessError) as exc:
+            rc = 127
+            out = str(exc)[:400]
+
+        labels["last_watch_at"] = now_ts
+        labels["last_watch_rc"] = rc
+
+        if watch_mode == "fail":
+            if rc == 0:
+                labels["watch_fail_streak"] = 0
+                labels.pop("watch_output", None)
+                db.update_task(self.conn, task.id, not_before=now_ts + rearm_s, labels=labels)
+                db.emit_event(
+                    self.conn,
+                    "runner",
+                    "watch_unchanged",
+                    {"mode": "fail", "rc": rc, "next_at": now_ts + rearm_s},
+                    project=task.project,
+                    goal_id=task.goal_id,
+                    task_id=task.id,
+                    ts=now_ts,
+                )
+                return False
+            labels["watch_output"] = f"watch_cmd exited {rc}:\n{out}".strip()[:2000]
+            labels["watch_fail_streak"] = int(labels.get("watch_fail_streak") or 0) + 1
+            db.update_task(self.conn, task.id, labels=labels)
+            return True
+
+        # Default mode: "change" — non-zero exit is a broken check (never silently treated as unchanged).
+        if rc != 0:
+            streak = int(labels.get("watch_fail_streak") or 0) + 1
+            labels["watch_fail_streak"] = streak
+            labels["last_watch_error"] = out[:400]
+            db.update_task(self.conn, task.id, not_before=now_ts + rearm_s, labels=labels)
+            if streak == 1 or streak % 3 == 0:
+                db.emit_event(
+                    self.conn,
+                    "runner",
+                    "watch_check_failed",
+                    {"rc": rc, "streak": streak, "error": out[:300], "watch_cmd": watch_cmd[:120]},
+                    project=task.project,
+                    goal_id=task.goal_id,
+                    task_id=task.id,
+                    ts=now_ts,
+                )
+                notify.notify_if_configured(
+                    self.conn,
+                    "watch_check_failed",
+                    f"AgentBoard Watch Failed ({task.project})",
+                    f"{task.id}: {task.title} (rc={rc}, streak={streak})",
+                )
+            return False
+
+        digest_hash = proactive.text_fingerprint(f"{rc}:{out}")
+        prev_hash = labels.get("last_watch_hash")
+        labels["watch_fail_streak"] = 0
+        labels.pop("last_watch_error", None)
+        if prev_hash is not None and prev_hash == digest_hash:
+            db.update_task(self.conn, task.id, not_before=now_ts + rearm_s, labels=labels)
+            db.emit_event(
+                self.conn,
+                "runner",
+                "watch_unchanged",
+                {"mode": "change", "hash": digest_hash, "next_at": now_ts + rearm_s},
+                project=task.project,
+                goal_id=task.goal_id,
+                task_id=task.id,
+                ts=now_ts,
+            )
+            return False
+
+        labels["last_watch_hash"] = digest_hash
+        if out:
+            labels["watch_output"] = out[:2000]
+        db.update_task(self.conn, task.id, labels=labels)
+        return True
+
     def fill(self, slots: int) -> str | None:
         """Attempt to claim and launch ready tasks up to `slots`."""
         c = self.conn
@@ -1207,6 +1318,12 @@ class Runner:
                 self.gates.setdefault(u.id, "compute_lock")
             return "compute_lock enabled"
 
+        has_non_opportunistic = any(
+            not bool((t.labels or {}).get("opportunistic"))
+            and not (projects.get(t.project) and projects[t.project].paused)
+            and not (t.park and not t.park.get("woken_at"))
+            for t in ready
+        )
         busy_dirs = self.busy_dirs()
         max_per_tick = int(_opt_cfg(c, "launch_per_tick", 0) or 0)
         launched = 0
@@ -1218,6 +1335,13 @@ class Runner:
                 continue
             if task.park and not task.park.get("woken_at"):
                 continue
+
+            if bool((task.labels or {}).get("opportunistic")):
+                gib_now = free_gib()
+                floor_now = float(config.get_cfg(c, "min_free_gib") or 0.0)
+                if has_non_opportunistic or (slots > 1 and len(self.children) >= slots - 1) or (floor_now > 0 and gib_now < floor_now + 2.0):
+                    self.gates[task.id] = "opportunistic_wait"
+                    continue
 
             # Pre-launch resource gate: hold task before claiming so we avoid park-loop churn.
             rb = resources.resource_block(c, task.resources, project=task.project, exclude_task=task.id)
@@ -1274,6 +1398,13 @@ class Runner:
                     break
 
             workdir = task.workdir or (proj.workdir if proj and proj.workdir else str(db.ab_home() / "work" / task.id))
+
+            # Zero-token watch_cmd gate: skip launching LLM/cmd when watch probe is unchanged or broken.
+            if not self._check_watch_gate(task, workdir):
+                continue
+            refreshed = db.get_task(c, task.id)
+            if refreshed is not None:
+                task = refreshed
 
             if task.kind == "cmd" or task.cmd:
                 if not task.cmd:
@@ -1860,19 +1991,63 @@ class Runner:
         if not every or every <= 0:
             return False
 
+        from agentboard.overseer import notify, proactive
+
+        now_ts = db.now()
+        labels = dict(task.labels or {})
+
+        # Repeat-output circuit breaker: pause recurring tasks emitting identical output N runs in a row.
+        repeat_limit = int(config.get_cfg(conn, "repeat_pause_runs") or 0)
+        if repeat_limit > 0 and task.result:
+            res_hash = proactive.text_fingerprint(task.result)
+            prev_hash = labels.get("last_result_hash")
+            streak = (int(labels.get("repeat_result_streak") or 0) + 1) if prev_hash == res_hash else 1
+            labels["last_result_hash"] = res_hash
+            labels["repeat_result_streak"] = streak
+            if streak >= repeat_limit:
+                db.update_task(
+                    conn,
+                    task.id,
+                    status="open",
+                    owner=None,
+                    lease_until=None,
+                    attempts=0,
+                    park=None,
+                    runnable=False,
+                    hold_reason=proactive.HOLD_REPEAT_PAUSED,
+                    labels=labels,
+                )
+                db.emit_event(
+                    conn,
+                    "runner",
+                    "recur_repeat_paused",
+                    {"streak": streak, "limit": repeat_limit, "hash": res_hash},
+                    project=task.project,
+                    goal_id=task.goal_id,
+                    task_id=task.id,
+                    ts=now_ts,
+                )
+                notify.notify_if_configured(
+                    conn,
+                    "recur_repeat_paused",
+                    f"AgentBoard Recurring Task Paused ({task.project})",
+                    f"{task.id}: {task.title} produced identical output {streak} times in a row.",
+                )
+                return False
+
         n = conn.execute(
             "SELECT COUNT(*) AS n FROM events WHERE task_id=? AND kind='recurred'",
             (task.id,),
         ).fetchone()["n"] + 1
-        max_runs = int(task.labels.get("max_runs") or 0)
+        max_runs = int(labels.get("max_runs") or 0)
         end_ts: float | None = None
-        if task.labels.get("ends"):
+        if labels.get("ends"):
             try:
-                end_ts = db.parse_time(task.labels["ends"])
+                end_ts = db.parse_time(labels["ends"])
             except ValueError:
                 end_ts = None
-        now_ts = db.now()
         if (max_runs and n > max_runs) or (end_ts is not None and now_ts + every > end_ts):
+            db.update_task(conn, task.id, labels=labels)
             db.emit_event(
                 conn,
                 "runner",
@@ -1897,6 +2072,7 @@ class Runner:
             not_before=nb,
             hold_reason=None,
             runnable=True,
+            labels=labels,
         )
         db.emit_event(
             conn,

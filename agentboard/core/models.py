@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Mapping
 
 AUTONOMY_MODES = ("autonomous", "balanced", "supervised")
+PROACTIVE_MODES = ("off", "propose", "auto")
 COST_MODES = ("eco", "balanced", "quality")
 GOAL_STATUSES = ("active", "blocked", "done", "cancelled")
 TASK_KINDS = ("agent", "cmd")

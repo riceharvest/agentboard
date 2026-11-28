@@ -18,6 +18,7 @@ pub struct Snapshot {
     #[serde(deserialize_with = "de_usage_summary")]
     pub usage: UsageSummary,
     pub resources: Vec<ResourcePool>,
+    pub inbox: Vec<InboxItem>,
     pub events: Vec<Event>,
     pub events_cursor: i64,
     pub tail: Option<Tail>,
@@ -84,6 +85,7 @@ pub struct Task {
     pub cmd: Option<String>,
     pub verify: Option<String>,
     pub resources: Vec<String>,
+    pub recur_every: Option<String>,
     pub attempts: i64,
     pub max_attempts: i64,
     pub owner: Option<String>,
@@ -314,6 +316,20 @@ where
         }
         _ => Ok(UsageSummary::default()),
     }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct InboxItem {
+    pub kind: String,
+    pub id: String,
+    pub project: String,
+    pub goal_id: Option<String>,
+    pub title: String,
+    pub detail: String,
+    pub recur_every: Option<String>,
+    pub watch_cmd: Option<String>,
+    pub ts: f64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

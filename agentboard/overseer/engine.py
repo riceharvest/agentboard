@@ -13,7 +13,7 @@ from agentboard.core.models import Route
 from agentboard.packs import loader
 from agentboard.prompts import composer
 
-from . import digest, journal, wake
+from . import digest, journal, proactive, wake
 
 RunnerFn = Callable[[str, Route | None, str], Any]
 
@@ -262,9 +262,10 @@ _THINK_BLOCK_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _SILENT_PREFIX_RE = re.compile(
-    r"^\s*(?:\*{1,2}|`)?(?:\[\s*SILENT\s*\]|SILENT\s*:|NO_REPLY\b|HEARTBEAT_OK\b)(?:\*{1,2}|`)?\s*[:\-–—]?\s*",
+    r"^\s*(?:\*{1,2}|`)?(?:\[\s*(?:SILENT|SLENT|SILEN|NO_REPLY|HEARTBEAT_OK)\s*\]?|SILENT\s*:|NO_REPLY\b|HEARTBEAT_OK\b)(?:\*{1,2}|`)?\s*[:\-–—]?\s*",
     re.IGNORECASE,
 )
+_CUTOFF_SILENT_RE = re.compile(r"^\s*\[\s*(?:S(?:I(?:L(?:E(?:N(?:T)?)?)?)?)?)?\s*$", re.IGNORECASE)
 _TOOL_NOISE_LINE_RE = re.compile(
     r"^\s*(?:\[tool[^\]]*\]|Tool\s+(?:call|result|output)\s*:|\$\s+ab\b).*$",
     re.IGNORECASE,
@@ -302,6 +303,9 @@ def parse_overseer_reply(text: str, *, is_background: bool = False) -> tuple[str
         remainder = cleaned[match.end():].strip()
         return None, _first_line_summary(remainder)
 
+    if is_background and _CUTOFF_SILENT_RE.match(cleaned):
+        return None, "silent (truncated marker)"
+
     if is_background:
         for line in cleaned.splitlines():
             line_match = _SILENT_PREFIX_RE.match(line)
@@ -336,6 +340,9 @@ def run_overseer_turn(
     conversation = db.list_messages(conn, scope=scope, limit=30)
     raw_entries = journal.recent_entries(conn, project=resolved_project, limit=15)
     journal_strs = [journal.format_entry(e) for e in raw_entries]
+    raw_declines = proactive.recent_declines(conn, project=resolved_project, limit=12)
+    decline_strs = [proactive.format_decline(e) for e in raw_declines]
+    proactive_mode = proactive.effective_proactive_mode(conn)
 
     proj_workdir = proj_obj.workdir if proj_obj else ""
     pack_path = proj_obj.pack_path if proj_obj else ""
@@ -348,6 +355,8 @@ def run_overseer_turn(
         goal=goal_obj,
         conversation=conversation,
         journal_entries=journal_strs,
+        declines=decline_strs,
+        proactive_mode=proactive_mode,
         pack=pack,
         project_agents_md=agents_md,
         wake_reason=wake_reason,

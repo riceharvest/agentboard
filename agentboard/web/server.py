@@ -44,6 +44,8 @@ ALLOWED_WEB_COMMANDS = frozenset({
     "sys.config",
     "task.add",
     "task.edit",
+    "task.approve",
+    "task.deny",
     "task.retry",
     "task.cancel",
     "task.merge",
@@ -58,7 +60,7 @@ ALLOWED_WEB_COMMANDS = frozenset({
 
 ALLOWED_RUNNER_ACTIONS = frozenset({"status", "pause", "resume", "drain", "reload", "slots", "kill"})
 ALLOWED_CONFIG_ACTIONS = frozenset({"ls", "get", "set"})
-ALLOWED_TASK_ACTIONS = frozenset({"add", "retry", "cancel", "done", "note", "merge", "edit"})
+ALLOWED_TASK_ACTIONS = frozenset({"add", "retry", "cancel", "done", "note", "merge", "edit", "approve", "deny"})
 ALLOWED_PROJECT_ACTIONS = frozenset({"ls", "add", "set", "rm"})
 
 

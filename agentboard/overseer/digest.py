@@ -500,8 +500,53 @@ def build_digest_data(
     held_tasks: list[dict[str, Any]] = []
     stuck_tasks: list[dict[str, Any]] = []
     recent_completed: list[dict[str, Any]] = []
+    scheduled_tasks: list[dict[str, Any]] = []
+    pending_approvals: list[dict[str, Any]] = []
+    unmerged_branches: list[dict[str, Any]] = []
 
     for t in all_tasks:
+        t_labels = t.labels or {}
+        if t.status in ("open", "claimed") and (
+            t.recur_every
+            or (t.not_before is not None and t.not_before > t_now)
+            or t_labels.get("watch_cmd")
+        ):
+            scheduled_tasks.append(
+                {
+                    "id": t.id,
+                    "project": t.project,
+                    "title": t.title,
+                    "status": t.status,
+                    "recur_every": t.recur_every,
+                    "not_before": t.not_before,
+                    "max_runs": t_labels.get("max_runs"),
+                    "ends": t_labels.get("ends"),
+                    "watch_cmd": t_labels.get("watch_cmd"),
+                    "hold_reason": t.hold_reason,
+                }
+            )
+        if t.status == "open" and t.hold_reason in ("awaiting_approval", "awaiting_edit_approval"):
+            pending_approvals.append(
+                {
+                    "id": t.id,
+                    "project": t.project,
+                    "goal_id": t.goal_id,
+                    "title": t.title,
+                    "hold_reason": t.hold_reason,
+                    "recur_every": t.recur_every,
+                    "watch_cmd": t_labels.get("watch_cmd"),
+                }
+            )
+        if t.status == "done" and t.worktree_branch and not t_labels.get("merged"):
+            unmerged_branches.append(
+                {
+                    "id": t.id,
+                    "project": t.project,
+                    "goal_id": t.goal_id,
+                    "title": t.title,
+                    "branch": t.worktree_branch,
+                }
+            )
         if t.status == "dead":
             dead_tasks.append(
                 {
@@ -631,6 +676,9 @@ def build_digest_data(
         },
         "live_runs": live_runs,
         "recent_completed": recent_completed,
+        "scheduled_tasks": scheduled_tasks,
+        "pending_approvals": pending_approvals,
+        "unmerged_branches": unmerged_branches,
         "waves": waves_data,
         "routes": _route_scoreboard_safe(conn),
         "quotas": _quotas_report_safe(conn),
@@ -732,6 +780,38 @@ def build_digest(
             tag = f" [{c['outcome_tag']}]" if c["outcome_tag"] else ""
             res = f": {c['result'][:120]}" if c["result"] else ""
             lines.append(f"- `{c['id']}` ({c['project']}/{c['type']}{tag}) {c['title']}{res}")
+        sections.append("\n".join(lines))
+
+    if data.get("pending_approvals"):
+        lines = ["### Pending Approvals"]
+        for p in data["pending_approvals"][:10]:
+            kind_s = "EDIT" if p["hold_reason"] == "awaiting_edit_approval" else "NEW"
+            sched = f" recur={p['recur_every']}" if p.get("recur_every") else ""
+            lines.append(f"- [{kind_s}] `{p['id']}` ({p['project']}): {p['title']}{sched}")
+        sections.append("\n".join(lines))
+
+    if data.get("scheduled_tasks"):
+        lines = ["### Scheduled & Recurring Tasks"]
+        for s in data["scheduled_tasks"][:15]:
+            bits: list[str] = []
+            if s.get("recur_every"):
+                bits.append(f"every={s['recur_every']}")
+            if s.get("max_runs"):
+                bits.append(f"max={s['max_runs']}")
+            if s.get("not_before"):
+                bits.append(f"next={db.fmt_ts(s['not_before'])}")
+            if s.get("watch_cmd"):
+                bits.append(f"watch=`{str(s['watch_cmd'])[:40]}`")
+            if s.get("hold_reason"):
+                bits.append(f"held={s['hold_reason']}")
+            meta = f" ({', '.join(bits)})" if bits else ""
+            lines.append(f"- `{s['id']}` ({s['project']}): {s['title']}{meta}")
+        sections.append("\n".join(lines))
+
+    if data.get("unmerged_branches"):
+        lines = ["### Unmerged Branches"]
+        for u in data["unmerged_branches"][:8]:
+            lines.append(f"- `{u['id']}` ({u['project']}): `{u['branch']}` — {u['title']}")
         sections.append("\n".join(lines))
 
     waves = data["waves"]

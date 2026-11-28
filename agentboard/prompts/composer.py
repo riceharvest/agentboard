@@ -203,6 +203,10 @@ def compose_worker_prompt(
     if verify_feedback and verify_feedback.strip():
         layers.append(("Previous Verification Failure (Fix Before Done)", verify_feedback.strip()))
 
+    task_labels = _field(task, "labels", {}) or {}
+    if isinstance(task_labels, Mapping) and task_labels.get("watch_output"):
+        layers.append(("Watch Trigger Output", str(task_labels["watch_output"]).strip()))
+
     layers.append((
         "THIS RUN",
         _task_body_block(
@@ -272,6 +276,8 @@ def compose_overseer_prompt(
     goal: Goal | Mapping[str, Any] | None = None,
     conversation: Sequence[Message | Mapping[str, Any]] = (),
     journal_entries: Sequence[str] = (),
+    declines: Sequence[str] = (),
+    proactive_mode: str = "propose",
     pack: Pack | None = None,
     project_agents_md: str = "",
     wake_reason: str = "",
@@ -284,6 +290,34 @@ def compose_overseer_prompt(
         entries = [str(e).strip() for e in journal_entries if str(e).strip()]
         if entries:
             layers.append(("Overseer Journal", "\n".join(f"- {e}" for e in entries)))
+
+    if declines:
+        dec_lines = [str(d).strip() for d in declines if str(d).strip()]
+        if dec_lines:
+            layers.append((
+                "Declined Proposals (Do Not Re-Propose)",
+                "\n".join(f"- {d}" for d in dec_lines),
+            ))
+
+    mode = str(proactive_mode or "propose").strip().lower()
+    if mode != "off":
+        autonomy = _field(project, "autonomy", "autonomous") if project is not None else "autonomous"
+        if mode == "propose" or autonomy in ("supervised", "balanced"):
+            pro_line = (
+                "Proactivity is ON (propose mode): when the user mentions time-bound work, follow-ups, "
+                "post-deploy/post-merge checks, or recurring watches — or when a goal finishes with a clear next step — "
+                "create the task directly with `--propose` (plus `--after`, `--recur`, `--max-runs`, or `--watch-cmd` as appropriate) "
+                "instead of merely offering in chat. The approval card IS the user's yes/no. "
+                "Check `### Scheduled & Recurring Tasks` first to avoid duplicates, never re-propose anything in `Declined Proposals`, "
+                "and never propose work for past events, finished items, or tasks the user explicitly deferred or opted out of."
+            )
+        else:
+            pro_line = (
+                "Proactivity is ON (auto mode): you may schedule bounded one-shot follow-ups (`--after`) or change-gated "
+                "watch tasks (`--recur` + `--watch-cmd` + `--max-runs`) directly when clearly helpful, while still checking "
+                "`### Scheduled & Recurring Tasks` to prevent duplicates and respecting `Declined Proposals`."
+            )
+        layers.append(("Proactivity Policy", pro_line))
 
     if goal is not None:
         gid = _field(goal, "id", "")

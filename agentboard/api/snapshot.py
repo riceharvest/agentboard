@@ -331,6 +331,7 @@ def take_snapshot(
             "cmd": row["cmd"],
             "verify": row["verify"],
             "resources": _load_json(row["resources"], list),
+            "recur_every": row["recur_every"],
             "attempts": int(row["attempts"] or 0),
             "max_attempts": int(row["max_attempts"] if row["max_attempts"] is not None else 3),
             "owner": row["owner"],
@@ -477,6 +478,11 @@ def take_snapshot(
     ]
 
     tail = _tail_run_log(conn, tail_run, tail_bytes) if tail_run is not None else None
+    try:
+        from agentboard.overseer import proactive as _proactive
+        inbox = _proactive.build_inbox(conn, project=project)
+    except Exception:
+        inbox = []
 
     return {
         "schema_version": 2,
@@ -489,6 +495,7 @@ def take_snapshot(
         "routes": routes,
         "usage": _usage_report(conn, now_ts),
         "resources": _resources_report(conn),
+        "inbox": inbox,
         "events": events,
         "events_cursor": events_cursor,
         "tail": tail,

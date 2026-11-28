@@ -78,6 +78,7 @@ instructions = "Verify test coverage, error handling, and backward compatibility
 - `[task_types.<name>]`: per-type `instructions` merged with the built-in guidance for that task type
 - `templates/<name>.{md,txt,prompt}`: appended into the task type's prompt layer whenever a task of `<name>` runs
 - `hooks/<name>.*`: indexed by stem name on the loaded `Pack.hooks` mapping
+- `[[proactive]]`: optional list of zero-token proactive watch routines (`name`, `watch_cmd`, `watch_mode` (`change` | `fail`), `every`, `mode` (`propose` | `auto`), `max_runs_per_day`, `task_type`, `title`, `prompt`, `verify`) evaluated during `selfheal` periodic passes when `proactive != "off"`
 
 ---
 

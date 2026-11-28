@@ -27,6 +27,17 @@ _IGNORE_EVENT_KINDS = frozenset(
         "parked",
         "quota_harvest",
         "route_health",
+        "proposal_created",
+        "proposal_approved",
+        "proposal_declined",
+        "edit_proposed",
+        "edit_approved",
+        "edit_declined",
+        "approval_grant_added",
+        "approval_grant_revoked",
+        "watch_unchanged",
+        "recurred",
+        "recur_ended",
     }
 )
 
@@ -249,10 +260,17 @@ def evaluate_wake(
 
         if kind in ("task_held", "held"):
             reason_txt = str(payload.get("hold_reason") or payload.get("reason") or "")
+            if reason_txt in ("awaiting_approval", "awaiting_edit_approval"):
+                continue
             if reason_txt.startswith("dep_cycle"):
                 _add_reason(strong_reasons, f"dep_cycle:{tid}" if tid else "dep_cycle")
             elif reason_txt in ("stalled", "budget") or "stalled" in reason_txt or "budget" in reason_txt or not reason_txt:
                 _add_reason(routine_reasons, f"task_held:{reason_txt or 'held'}")
+            _note_target(proj, gid)
+            continue
+
+        if kind in ("watch_check_failed", "recur_repeat_paused", "quota_recovered", "recurring_prior"):
+            _add_reason(routine_reasons, f"{kind}:{tid}" if tid else kind)
             _note_target(proj, gid)
             continue
 

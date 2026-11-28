@@ -2,13 +2,14 @@
 use crate::app::{App, Hit, Mode, OverseerTarget, Screen, LANES, OPS_SECTIONS};
 use crate::model::{ChatMessage, Task};
 use crate::theme::{self, base, bold, dim, fg};
-use crate::util::{bar, fmt_clock, fmt_dur, fmt_hms, fmt_num, md_lines, pad, trunc};
+use crate::util::{bar, fmt_clock, fmt_dur, fmt_hms, fmt_num, md_lines, pad, text_width, trunc};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use serde_json::Value;
+use unicode_width::UnicodeWidthChar;
 
 const ACROSS: Direction = Direction::Vertical.perpendicular();
 
@@ -59,6 +60,140 @@ fn block(title: &str, focused: bool) -> Block<'static> {
 
 fn sp(s: impl Into<String>, st: Style) -> Span<'static> {
     Span::styled(s.into(), st)
+}
+
+#[derive(Clone, Copy)]
+enum InputItem {
+    Ch(char),
+    Cursor,
+}
+
+impl InputItem {
+    fn width(self) -> usize {
+        match self {
+            InputItem::Ch(c) => UnicodeWidthChar::width(c).unwrap_or(0),
+            InputItem::Cursor => 1,
+        }
+    }
+}
+
+/// Word-wrap editable text to `width` columns with a `" › "` / `"   "` gutter and inline `"▌"` cursor.
+/// Returns `(lines, cursor_row)` so the caller can auto-grow and scroll to always keep the cursor visible.
+fn wrap_input_with_cursor(text: &str, cursor_byte: usize, width: usize) -> (Vec<Line<'static>>, usize) {
+    let mut cur = cursor_byte.min(text.len());
+    while cur > 0 && !text.is_char_boundary(cur) {
+        cur -= 1;
+    }
+    let avail = width.saturating_sub(3).max(1);
+
+    let mut items: Vec<InputItem> = Vec::with_capacity(text.chars().count() + 1);
+    let mut inserted_cursor = false;
+    for (idx, ch) in text.char_indices() {
+        if idx == cur && !inserted_cursor {
+            items.push(InputItem::Cursor);
+            inserted_cursor = true;
+        }
+        items.push(InputItem::Ch(ch));
+    }
+    if !inserted_cursor {
+        items.push(InputItem::Cursor);
+    }
+
+    let mut rows: Vec<Vec<InputItem>> = vec![vec![]];
+    let mut col = 0usize;
+    let mut i = 0usize;
+    while i < items.len() {
+        match items[i] {
+            InputItem::Ch('\n') => {
+                rows.push(vec![]);
+                col = 0;
+                i += 1;
+            }
+            InputItem::Ch(c) if c.is_whitespace() => {
+                let cw = InputItem::Ch(c).width();
+                if col + cw > avail && col > 0 {
+                    rows.push(vec![]);
+                    col = 0;
+                }
+                rows.last_mut().unwrap().push(InputItem::Ch(c));
+                col += cw;
+                i += 1;
+            }
+            _ => {
+                let start = i;
+                let mut word_w = 0usize;
+                while i < items.len() {
+                    match items[i] {
+                        InputItem::Ch('\n') => break,
+                        InputItem::Ch(c) if c.is_whitespace() => break,
+                        it => {
+                            word_w += it.width();
+                            i += 1;
+                        }
+                    }
+                }
+                if col > 0 && col + word_w > avail && word_w <= avail {
+                    rows.push(vec![]);
+                    col = 0;
+                }
+                for &it in &items[start..i] {
+                    let iw = it.width();
+                    if col > 0 && col + iw > avail {
+                        rows.push(vec![]);
+                        col = 0;
+                    }
+                    rows.last_mut().unwrap().push(it);
+                    col += iw;
+                }
+            }
+        }
+    }
+
+    let mut cursor_row = 0usize;
+    let mut out: Vec<Line<'static>> = Vec::with_capacity(rows.len());
+    for (ri, row) in rows.into_iter().enumerate() {
+        let mut spans = vec![if ri == 0 { sp(" › ", fg(theme::ACCENT)) } else { sp("   ", dim()) }];
+        let mut buf = String::new();
+        for it in row {
+            match it {
+                InputItem::Ch(c) => buf.push(c),
+                InputItem::Cursor => {
+                    if !buf.is_empty() {
+                        spans.push(sp(std::mem::take(&mut buf), base()));
+                    }
+                    spans.push(sp("▌", fg(theme::ACCENT)));
+                    cursor_row = ri;
+                }
+            }
+        }
+        if !buf.is_empty() {
+            spans.push(sp(buf, base()));
+        }
+        out.push(Line::from(spans));
+    }
+    (out, cursor_row)
+}
+
+/// Tail-window a single-line text input so the rightmost `max_w` columns stay visible as the user types.
+fn tail_window(s: &str, max_w: usize) -> String {
+    if max_w == 0 || text_width(s) <= max_w {
+        return s.to_string();
+    }
+    let keep = max_w.saturating_sub(1);
+    let mut rev_chars = Vec::new();
+    let mut used = 0usize;
+    for ch in s.chars().rev() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + cw > keep {
+            break;
+        }
+        rev_chars.push(ch);
+        used += cw;
+    }
+    rev_chars.reverse();
+    let mut out = String::from("…");
+    out.extend(rev_chars);
+    out
 }
 
 fn state_color(state: &str) -> Color {
@@ -188,10 +323,16 @@ fn hints(app: &App) -> &'static str {
 
 fn footer(app: &App, f: &mut Frame, area: Rect) {
     let line = match &app.mode {
-        Mode::Filter => Line::from(vec![sp("/", fg(theme::ACCENT)), sp(app.input.clone(), base()), sp("▌", fg(theme::ACCENT)), sp("   Enter keep · Esc clear", dim())]),
+        Mode::Filter => {
+            let max_in = (area.width as usize).saturating_sub(28).max(8);
+            let shown = tail_window(&app.input, max_in);
+            Line::from(vec![sp("/", fg(theme::ACCENT)), sp(shown, base()), sp("▌", fg(theme::ACCENT)), sp("   Enter keep · Esc clear", dim())])
+        }
         Mode::Palette => {
+            let max_in = (area.width as usize).saturating_sub(16).max(8);
+            let shown = tail_window(&app.input, max_in);
             let sugg: Vec<&str> = App::COMMANDS.iter().copied().filter(|c| c.starts_with(app.input.split(' ').next().unwrap_or(""))).take(10).collect();
-            Line::from(vec![sp(":", fg(theme::ACCENT)), sp(app.input.clone(), base()), sp("▌", fg(theme::ACCENT)), sp(format!("   {}", sugg.join(" ")), dim())])
+            Line::from(vec![sp(":", fg(theme::ACCENT)), sp(shown, base()), sp("▌", fg(theme::ACCENT)), sp(format!("   {}", sugg.join(" ")), dim())])
         }
         _ => {
             if let Some((t, _, err)) = &app.toast {
@@ -264,8 +405,24 @@ fn overseer(app: &mut App, f: &mut Frame, area: Rect) {
     f.render_widget(Paragraph::new(lines).style(base()), inner);
     app.hits.extend(hits);
 
-    // Right pane: Conversation thread + interactive input box
-    let right_rows = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(5), Constraint::Length(3)]).split(cols[1]);
+    // Right pane: Conversation thread + auto-growing, wrapped interactive input box
+    let editing = matches!(app.mode, Mode::ChatInput);
+    let input_inner_w = cols[1].width.saturating_sub(2) as usize;
+    let max_input_lines = (cols[1].height / 3).clamp(3, 6) as usize;
+    let (wrapped_input, cursor_row) = if editing {
+        wrap_input_with_cursor(&app.chat_buf, app.chat_cursor, input_inner_w)
+    } else {
+        (vec![], 0)
+    };
+    let input_box_h = if editing {
+        (wrapped_input.len().clamp(1, max_input_lines) as u16) + 2
+    } else {
+        3
+    };
+    let right_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(5), Constraint::Length(input_box_h)])
+        .split(cols[1]);
     let target = app.selected_overseer_target();
     let scope = target.scope();
     let thread_title = match &target {
@@ -330,16 +487,35 @@ fn overseer(app: &mut App, f: &mut Frame, area: Rect) {
     f.render_widget(Paragraph::new(conv_lines).style(base()).wrap(Wrap { trim: false }).scroll((scroll, 0)), inner);
 
     // Interactive chat input box
-    let editing = matches!(app.mode, Mode::ChatInput);
-    let input_blk = block(if editing { "message Overseer (Enter sends, Esc cancels)" } else { "chat input (press i or Enter to type, g for new goal)" }, editing);
+    let input_title = if editing {
+        if wrapped_input.len() > max_input_lines {
+            format!("message Overseer (Enter sends · Shift-Enter newline · Esc cancels · line {}/{})", cursor_row + 1, wrapped_input.len())
+        } else {
+            "message Overseer (Enter sends · Esc cancels)".into()
+        }
+    } else if !app.chat_buf.is_empty() {
+        format!("chat input · draft saved (press i or Enter to resume · target: {scope})")
+    } else {
+        "chat input (press i or Enter to type, g for new goal)".into()
+    };
+    let input_blk = block(&input_title, editing);
     let input_inner = input_blk.inner(right_rows[1]);
     f.render_widget(input_blk, right_rows[1]);
-    let input_line = if editing {
-        Line::from(vec![sp(" › ", fg(theme::ACCENT)), sp(app.chat_buf.clone(), base()), sp("▌", fg(theme::ACCENT))])
+    if editing {
+        let vis_h = input_inner.height.max(1) as usize;
+        let total = wrapped_input.len();
+        let scroll_y = cursor_row
+            .saturating_sub(vis_h.saturating_sub(1))
+            .min(total.saturating_sub(vis_h)) as u16;
+        f.render_widget(Paragraph::new(wrapped_input).style(base()).scroll((scroll_y, 0)), input_inner);
     } else {
-        Line::from(vec![sp(" › ", dim()), sp(format!("target: {scope}"), dim())])
-    };
-    f.render_widget(Paragraph::new(input_line).style(base()), input_inner);
+        let line = if app.chat_buf.is_empty() {
+            Line::from(vec![sp(" › ", dim()), sp(format!("target: {scope}"), dim())])
+        } else {
+            Line::from(vec![sp(" › ", dim()), sp(trunc(&app.chat_buf, input_inner.width.saturating_sub(3) as usize), dim())])
+        };
+        f.render_widget(Paragraph::new(line).style(base()), input_inner);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------- Tab 2: Board (Tasks)
@@ -880,14 +1056,25 @@ fn overlays(app: &mut App, f: &mut Frame, area: Rect) {
             f.render_widget(Paragraph::new(lines).style(base()).block(block("keys · ? or Esc closes", true)), rect);
         }
         Mode::Prompt(p) => {
-            let rect = centered(area, 78, 6);
+            let max_in_lines = 4usize;
+            let modal_w = 78u16.min(area.width);
+            let inner_w = modal_w.saturating_sub(2) as usize;
+            let (wrapped, cur_row) = wrap_input_with_cursor(&p.buf, p.buf.len(), inner_w);
+            let shown_lines = wrapped.len().clamp(1, max_in_lines);
+            let rect = centered(area, modal_w, (shown_lines as u16) + 5);
             f.render_widget(Clear, rect);
-            let lines = vec![
-                Line::from(vec![sp(" › ", fg(theme::ACCENT)), sp(p.buf.clone(), base()), sp("▌", fg(theme::ACCENT))]),
-                Line::from(""),
-                Line::from(sp(format!(" {}", p.hint), dim())),
-            ];
-            f.render_widget(Paragraph::new(lines).style(base()).block(block(&p.title, true)), rect);
+            let blk = block(&p.title, true);
+            let inner = blk.inner(rect);
+            f.render_widget(blk, rect);
+            let parts = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(shown_lines as u16), Constraint::Length(1), Constraint::Min(1)])
+                .split(inner);
+            let scroll_y = cur_row
+                .saturating_sub(shown_lines.saturating_sub(1))
+                .min(wrapped.len().saturating_sub(shown_lines)) as u16;
+            f.render_widget(Paragraph::new(wrapped).style(base()).scroll((scroll_y, 0)), parts[0]);
+            f.render_widget(Paragraph::new(Line::from(sp(format!(" {}", p.hint), dim()))).style(base()), parts[2]);
         }
         Mode::Confirm(c) => {
             let rect = centered(area, 80, 6);

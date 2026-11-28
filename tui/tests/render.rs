@@ -116,6 +116,36 @@ fn header_and_overseer_landing_screen() {
 }
 
 #[test]
+fn overseer_chat_input_wraps_grows_and_scrolls_to_cursor() {
+    let mut a = app(false);
+    key(&mut a, 'i');
+    assert!(matches!(a.mode, Mode::ChatInput));
+
+    // Type a very long message that exceeds the input width many times over
+    let long_msg = "Please check the deployment pipeline and verify every integration test across all modules before cutting the next release tag because we want zero regressions in production TAIL_MARKER_END";
+    for c in long_msg.chars() {
+        key(&mut a, c);
+    }
+    let s = draw(&mut a, 90, 24);
+    has(&s, &["TAIL_MARKER_END▌"]);
+
+    // Moving cursor left and inserting text updates the middle of the message
+    for _ in 0..3 {
+        a.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    }
+    for c in "MID_".chars() {
+        key(&mut a, c);
+    }
+    let s_mid = draw(&mut a, 90, 24);
+    has(&s_mid, &["TAIL_MARKER_MID_▌END"]);
+
+    // Home scrolls back to the start of the message so the beginning is visible
+    a.on_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    let s_top = draw(&mut a, 90, 24);
+    has(&s_top, &[" › ▌Please check"]);
+}
+
+#[test]
 fn board_five_lanes_filter_project_switch_and_card_detail() {
     let mut a = app(false);
     a.set_screen(Screen::Board);

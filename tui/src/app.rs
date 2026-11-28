@@ -162,6 +162,7 @@ pub struct App {
     pub mode: Mode,
     pub input: String,
     pub chat_buf: String,
+    pub chat_cursor: usize,
     pub filter: String,
     pub card: Option<String>,
     pub detail: Option<(String, Detail, Instant)>,
@@ -203,6 +204,7 @@ impl App {
             mode: Mode::Normal,
             input: String::new(),
             chat_buf: String::new(),
+            chat_cursor: 0,
             filter: String::new(),
             card: None,
             detail: None,
@@ -885,21 +887,7 @@ impl App {
                 }
                 _ => self.mode = Mode::Normal,
             },
-            Mode::ChatInput => match k.code {
-                KeyCode::Esc => self.mode = Mode::Normal,
-                KeyCode::Enter => {
-                    let msg = std::mem::take(&mut self.chat_buf);
-                    self.mode = Mode::Normal;
-                    self.send_chat(&msg);
-                }
-                KeyCode::Backspace => {
-                    self.chat_buf.pop();
-                }
-                KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.chat_buf.push(c);
-                }
-                _ => {}
-            },
+            Mode::ChatInput => self.chat_input_key(k),
             Mode::Prompt(mut p) => match k.code {
                 KeyCode::Esc => self.mode = Mode::Normal,
                 KeyCode::Enter => {
@@ -957,6 +945,77 @@ impl App {
                 }
             }
             Mode::Normal => self.normal_key(k),
+        }
+    }
+
+    fn clamp_chat_cursor(&mut self) {
+        let mut idx = self.chat_cursor.min(self.chat_buf.len());
+        while idx > 0 && !self.chat_buf.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        self.chat_cursor = idx;
+    }
+
+    fn chat_input_key(&mut self, k: KeyEvent) {
+        self.clamp_chat_cursor();
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let shift_or_alt = k.modifiers.contains(KeyModifiers::SHIFT) || k.modifiers.contains(KeyModifiers::ALT);
+        match k.code {
+            KeyCode::Esc => self.mode = Mode::Normal,
+            KeyCode::Enter if shift_or_alt => {
+                self.chat_buf.insert(self.chat_cursor, '\n');
+                self.chat_cursor += 1;
+            }
+            KeyCode::Enter => {
+                let msg = std::mem::take(&mut self.chat_buf);
+                self.chat_cursor = 0;
+                self.mode = Mode::Normal;
+                self.send_chat(&msg);
+            }
+            KeyCode::Left => {
+                if let Some((prev, _)) = self.chat_buf[..self.chat_cursor].char_indices().next_back() {
+                    self.chat_cursor = prev;
+                }
+            }
+            KeyCode::Right => {
+                if let Some(ch) = self.chat_buf[self.chat_cursor..].chars().next() {
+                    self.chat_cursor += ch.len_utf8();
+                }
+            }
+            KeyCode::Home => self.chat_cursor = 0,
+            KeyCode::End => self.chat_cursor = self.chat_buf.len(),
+            KeyCode::Char('a') if ctrl => self.chat_cursor = 0,
+            KeyCode::Char('e') if ctrl => self.chat_cursor = self.chat_buf.len(),
+            KeyCode::Char('u') if ctrl => {
+                self.chat_buf.drain(..self.chat_cursor);
+                self.chat_cursor = 0;
+            }
+            KeyCode::Char('w') if ctrl => {
+                let before = &self.chat_buf[..self.chat_cursor];
+                let trimmed = before.trim_end_matches(|c: char| c.is_whitespace());
+                let cut = trimmed
+                    .rfind(|c: char| c.is_whitespace())
+                    .map(|i| i + trimmed[i..].chars().next().map_or(1, char::len_utf8))
+                    .unwrap_or(0);
+                self.chat_buf.drain(cut..self.chat_cursor);
+                self.chat_cursor = cut;
+            }
+            KeyCode::Backspace => {
+                if let Some((prev, _)) = self.chat_buf[..self.chat_cursor].char_indices().next_back() {
+                    self.chat_buf.drain(prev..self.chat_cursor);
+                    self.chat_cursor = prev;
+                }
+            }
+            KeyCode::Delete => {
+                if let Some(ch) = self.chat_buf[self.chat_cursor..].chars().next() {
+                    self.chat_buf.drain(self.chat_cursor..self.chat_cursor + ch.len_utf8());
+                }
+            }
+            KeyCode::Char(c) if !ctrl => {
+                self.chat_buf.insert(self.chat_cursor, c);
+                self.chat_cursor += c.len_utf8();
+            }
+            _ => {}
         }
     }
 

@@ -1,0 +1,649 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AgentBoard v2 — Orchestration Studio</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect width='24' height='24' rx='5' fill='%23090b10'/%3E%3Crect x='3' y='3' width='7.5' height='7.5' rx='2' stroke='%23818cf8' stroke-width='2'/%3E%3Crect x='13.5' y='3' width='7.5' height='7.5' rx='2' stroke='%2306b6d4' stroke-width='2'/%3E%3Crect x='3' y='13.5' width='7.5' height='7.5' rx='2' stroke='%2310b981' stroke-width='2'/%3E%3Cpath d='M13.5 17.25h7.5M17.25 13.5v7.5' stroke='%23edf2f7' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+  <div class="app-shell" id="appShell">
+    <div class="rail-backdrop" id="railBackdrop"></div>
+    <aside class="rail" id="appRail" aria-label="Primary navigation">
+      <div class="rail-header">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <rect x="2.5" y="2.5" width="8" height="8" rx="2.2" stroke="#818cf8" stroke-width="1.8" />
+              <rect x="13.5" y="2.5" width="8" height="8" rx="2.2" stroke="#06b6d4" stroke-width="1.8" />
+              <rect x="2.5" y="13.5" width="8" height="8" rx="2.2" stroke="#10b981" stroke-width="1.8" />
+              <path d="M13.5 17.5h8M17.5 13.5v8" stroke="#edf2f7" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+          </span>
+          <div class="brand-text">
+            <span class="brand-name">AgentBoard</span>
+            <span class="brand-ver">v2</span>
+          </div>
+        </div>
+        <span class="conn-pill" id="sseStatus" title="Live event stream">
+          <span class="dot"></span>
+          <span class="conn-label">Live</span>
+        </span>
+      </div>
+
+      <nav class="rail-nav" aria-label="Views">
+        <button class="rail-link active" data-view="overseer" type="button">
+          <span class="rail-ico" data-ico="cpu"></span>
+          <span class="rail-label">Overseer</span>
+          <span class="rail-badge" id="badge-overseer">0</span>
+        </button>
+        <button class="rail-link" data-view="board" type="button">
+          <span class="rail-ico" data-ico="kanban"></span>
+          <span class="rail-label">Board &amp; DAG</span>
+          <span class="rail-badge" id="badge-board">0</span>
+        </button>
+        <button class="rail-link" data-view="running" type="button">
+          <span class="rail-ico" data-ico="terminal"></span>
+          <span class="rail-label">Running</span>
+          <span class="rail-badge" id="badge-running">0</span>
+        </button>
+        <button class="rail-link" data-view="routes" type="button">
+          <span class="rail-ico" data-ico="layers"></span>
+          <span class="rail-label">Routes &amp; Cost</span>
+          <span class="rail-badge" id="badge-routes">0</span>
+        </button>
+        <button class="rail-link" data-view="system" type="button">
+          <span class="rail-ico" data-ico="server"></span>
+          <span class="rail-label">System &amp; Feed</span>
+          <span class="rail-badge" id="badge-system">0</span>
+        </button>
+      </nav>
+
+      <div class="rail-section">
+        <div class="rail-section-head">
+          <span>Projects</span>
+          <button class="icon-btn" id="btnNewProject" type="button" title="New Project">
+            <span data-ico="plus"></span>
+          </button>
+        </div>
+        <div class="rail-projects" id="projectsNavList"></div>
+      </div>
+
+      <div class="rail-footer">
+        <div class="runner-card" id="railRunnerCard">
+          <div class="runner-card-top">
+            <div class="runner-state">
+              <span class="status-dot" id="railRunnerDot"></span>
+              <span id="railRunnerLabel">Runner</span>
+            </div>
+            <button class="btn-mini" id="btnRailPause" type="button">Pause</button>
+          </div>
+          <div class="runner-card-meta">
+            <span id="railRunnerSlots" class="mono">0/0 slots</span>
+            <span id="railRunnerRam" class="mono">? GiB</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn mobile-only" id="btnMobileNav" type="button" title="Toggle navigation">
+            <span data-ico="menu"></span>
+          </button>
+          <h1 class="view-title" id="viewTitle">Overseer</h1>
+          <div class="scope-crumb" id="scopeBreadcrumb">
+            <span class="crumb-sep">/</span>
+            <span class="crumb-pill">All Projects</span>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <button class="cmd-trigger" id="btnCmdPalette" type="button" title="Command Palette (Ctrl+K / Cmd+K)">
+            <span class="cmd-ico" data-ico="search"></span>
+            <span>Search or jump…</span>
+            <kbd>⌘K</kbd>
+          </button>
+          <div class="spend-pill" id="topSpendPill" title="Today's spend">
+            <span class="spend-label">Today</span>
+            <span class="spend-val mono">$0.00</span>
+          </div>
+          <button class="btn btn-primary" id="btnNewGoal" type="button">
+            <span data-ico="plus"></span>
+            <span>New Goal</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="workspace" id="workspaceMain">
+        <!-- View 1: Overseer -->
+        <section class="view active view-overseer" id="view-overseer">
+          <div class="overseer-grid">
+            <div class="panel goals-panel">
+              <div class="panel-head">
+                <div class="panel-title-wrap">
+                  <h2>Goals</h2>
+                  <span class="count-pill" id="goalsCountPill">0</span>
+                </div>
+                <div class="panel-actions">
+                  <select id="goalStatusFilter" class="select-compact" aria-label="Filter goals">
+                    <option value="active">Active</option>
+                    <option value="all">All</option>
+                  </select>
+                  <button class="btn btn-ghost btn-sm" id="btnOverseerNewGoal" type="button" title="Create Goal">
+                    <span data-ico="plus"></span>
+                  </button>
+                </div>
+              </div>
+              <div class="goals-list" id="goalsList"></div>
+            </div>
+
+            <div class="panel chat-panel">
+              <div class="panel-head chat-head">
+                <div class="chat-head-left">
+                  <div class="chat-avatar" aria-hidden="true">
+                    <span data-ico="sparkles"></span>
+                  </div>
+                  <div>
+                    <h2 id="chatScopeTitle">Global Overseer</h2>
+                    <div class="chat-sub" id="chatScopeMeta">All projects &amp; active workstreams</div>
+                  </div>
+                </div>
+                <div class="panel-actions">
+                  <button class="btn btn-secondary btn-sm" id="btnChatSelfheal" type="button">
+                    <span data-ico="shield"></span>
+                    <span>Self-Heal</span>
+                  </button>
+                  <button class="btn btn-secondary btn-sm" id="btnChatPause" type="button">
+                    <span data-ico="pause"></span>
+                    <span>Pause</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="chat-log" id="chatLog"></div>
+
+              <div class="starter-strip" id="starterChips">
+                <button class="chip-btn" type="button" data-prompt="Summarize current blockers">Summarize current blockers</button>
+                <button class="chip-btn" type="button" data-prompt="Review route costs & failures">Review route costs &amp; failures</button>
+                <button class="chip-btn" type="button" data-prompt="What shipped recently?">What shipped recently?</button>
+              </div>
+
+              <form class="chat-composer" id="chatForm">
+                <textarea id="chatInput" rows="1" placeholder="Message the Overseer… (Enter to send, Shift+Enter for newline)" required></textarea>
+                <div class="composer-footer">
+                  <label class="checkbox-inline" title="Run Overseer turn synchronously before returning">
+                    <input type="checkbox" id="chatSyncCheck" />
+                    <span>Run sync</span>
+                  </label>
+                  <div class="composer-right">
+                    <span class="hint-text">↵ Send · ⇧↵ Newline</span>
+                    <button class="btn btn-primary btn-sm" id="btnChatSend" type="submit">
+                      <span data-ico="send"></span>
+                      <span>Send</span>
+                    </button>
+                  </div>
+                </div>
+              </form>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 2: Board & DAG -->
+        <section class="view" id="view-board">
+          <div class="view-toolbar">
+            <div class="toolbar-group">
+              <select id="boardProjectFilter" class="select-control" aria-label="Board project filter">
+                <option value="">All Projects</option>
+              </select>
+              <select id="boardGoalFilter" class="select-control" aria-label="Board goal filter">
+                <option value="">All Goals</option>
+              </select>
+              <div class="search-wrap">
+                <span class="search-ico" data-ico="search"></span>
+                <input id="boardSearch" type="search" placeholder="Search tasks, IDs, types…" />
+              </div>
+            </div>
+            <div class="toolbar-group">
+              <div class="segmented" id="boardModeToggle" role="tablist" aria-label="Board view mode">
+                <button class="seg-btn active" type="button" data-mode="kanban" role="tab" aria-selected="true">
+                  <span data-ico="kanban"></span>
+                  <span>Kanban</span>
+                </button>
+                <button class="seg-btn" type="button" data-mode="dag" role="tab" aria-selected="false">
+                  <span data-ico="git-branch"></span>
+                  <span>DAG Waves</span>
+                </button>
+              </div>
+              <button class="btn btn-primary btn-sm" id="btnNewTask" type="button">
+                <span data-ico="plus"></span>
+                <span>New Task</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="boardKanbanContainer">
+            <div class="kanban-lanes" id="boardLanes"></div>
+          </div>
+
+          <div id="boardDagContainer" class="hidden">
+            <div class="dag-bar">
+              <div class="dag-stats" id="dagSummary"></div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="dagCriticalToggle" checked />
+                <span class="toggle-track"></span>
+                <span class="toggle-label">Highlight Critical Path</span>
+              </label>
+            </div>
+            <div class="panel dag-viewport" id="dagGraph"></div>
+          </div>
+        </section>
+
+        <!-- View 3: Running -->
+        <section class="view" id="view-running">
+          <div class="running-grid">
+            <div class="running-sidebar">
+              <div class="panel">
+                <div class="panel-head">
+                  <div class="panel-title-wrap">
+                    <h2>Active Runs</h2>
+                    <span class="count-pill" id="runningChildrenCount">0</span>
+                  </div>
+                </div>
+                <div class="stack-list" id="runningChildrenList"></div>
+              </div>
+              <div class="panel">
+                <div class="panel-head">
+                  <div class="panel-title-wrap">
+                    <h2>Parked Jobs</h2>
+                    <span class="count-pill" id="parkedJobsCount">0</span>
+                  </div>
+                </div>
+                <div class="stack-list" id="parkedJobsList"></div>
+              </div>
+            </div>
+
+            <div class="panel terminal-panel">
+              <div class="panel-head terminal-head">
+                <div class="terminal-title-wrap">
+                  <span class="status-dot" id="tailStatusDot"></span>
+                  <h2 id="tailTitle">Live Output Tail</h2>
+                  <span class="meta-tag mono" id="tailRefreshMeta">Idle</span>
+                </div>
+                <div class="panel-actions">
+                  <label class="checkbox-inline">
+                    <input type="checkbox" id="tailAutoScroll" checked />
+                    <span>Auto-scroll</span>
+                  </label>
+                  <button class="btn btn-secondary btn-sm" id="btnCopyTail" type="button">
+                    <span data-ico="copy"></span>
+                    <span>Copy</span>
+                  </button>
+                  <button class="btn btn-secondary btn-sm" id="btnRefreshTail" type="button">
+                    <span data-ico="refresh"></span>
+                    <span>Refresh</span>
+                  </button>
+                </div>
+              </div>
+              <div class="terminal-body" id="tailViewer">
+                <div class="empty-state">
+                  <span class="empty-ico" data-ico="terminal"></span>
+                  <div class="empty-title">No active run selected</div>
+                  <div class="empty-sub">Select a live run on the left to stream its output log.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 4: Routes & Cost -->
+        <section class="view" id="view-routes">
+          <div class="kpi-grid" id="routesKpis"></div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div class="panel-title-wrap">
+                <h2>Route Scoreboard</h2>
+                <span class="count-pill" id="routesCountPill">0</span>
+              </div>
+              <div class="panel-actions">
+                <div class="search-wrap">
+                  <span class="search-ico" data-ico="search"></span>
+                  <input id="routeSearch" type="search" placeholder="Filter routes…" />
+                </div>
+                <button class="btn btn-secondary btn-sm" id="btnDiscoverRoutes" type="button">
+                  <span data-ico="refresh"></span>
+                  <span>Discover Routes</span>
+                </button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Route</th>
+                    <th>Tier</th>
+                    <th class="num">Rank</th>
+                    <th>Acceptance</th>
+                    <th class="num">$/Acc</th>
+                    <th>Health</th>
+                    <th class="right">Enabled</th>
+                  </tr>
+                </thead>
+                <tbody id="routesTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="routes-bottom-grid">
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Quota Buckets</h2>
+              </div>
+              <div class="buckets-grid" id="bucketsGrid"></div>
+            </div>
+            <div class="panel">
+              <div class="panel-head">
+                <div class="panel-title-wrap">
+                  <h2>Outcome Breakdown</h2>
+                  <span class="meta-tag mono" id="outcomesTotals"></span>
+                </div>
+                <div class="segmented segmented-sm" id="outcomesSinceFilter">
+                  <button class="seg-btn" type="button" data-since="24h">24h</button>
+                  <button class="seg-btn active" type="button" data-since="7d">7d</button>
+                  <button class="seg-btn" type="button" data-since="30d">30d</button>
+                  <button class="seg-btn" type="button" data-since="all">All</button>
+                </div>
+              </div>
+              <div id="outcomesChart"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 5: System & Feed -->
+        <section class="view" id="view-system">
+          <div class="system-top-grid">
+            <div class="panel" id="runnerControlPanel"></div>
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Resource Pools &amp; Locks</h2>
+              </div>
+              <div id="resourcesGrid"></div>
+            </div>
+          </div>
+
+          <div class="system-bottom-grid">
+            <div class="panel">
+              <div class="panel-head">
+                <div class="panel-title-wrap">
+                  <h2>Configuration</h2>
+                  <span class="meta-tag">Essential runtime controls</span>
+                </div>
+                <button class="btn btn-secondary btn-sm" id="btnToggleAdvancedCfg" type="button">Show Advanced</button>
+              </div>
+              <div class="table-wrap config-table-wrap">
+                <table class="data-table config-table">
+                  <thead>
+                    <tr>
+                      <th>Key</th>
+                      <th>Value</th>
+                      <th>Description</th>
+                      <th class="right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="configTableBody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <div class="panel-title-wrap">
+                  <h2>Live Event Feed</h2>
+                  <span class="count-pill" id="feedCountPill">0</span>
+                </div>
+                <div class="panel-actions">
+                  <div class="segmented segmented-sm" id="feedKindFilters">
+                    <button class="seg-btn active" type="button" data-kind="all">All</button>
+                    <button class="seg-btn" type="button" data-kind="tasks">Tasks</button>
+                    <button class="seg-btn" type="button" data-kind="overseer">Overseer</button>
+                    <button class="seg-btn" type="button" data-kind="errors">Errors</button>
+                  </div>
+                  <div class="search-wrap">
+                    <span class="search-ico" data-ico="search"></span>
+                    <input id="feedSearch" type="search" placeholder="Search events…" />
+                  </div>
+                </div>
+              </div>
+              <div class="feed-list" id="feedList"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Slide-over Task Inspector Drawer -->
+  <div class="drawer-backdrop hidden" id="taskDrawerBackdrop"></div>
+  <aside class="task-drawer hidden" id="taskDrawer" aria-label="Task Inspector">
+    <div class="drawer-head" id="drawerHeader"></div>
+    <div class="drawer-body" id="drawerBody"></div>
+    <div class="drawer-foot" id="drawerFooter"></div>
+  </aside>
+
+  <!-- Modals -->
+  <div class="modal-backdrop hidden" id="modalBackdrop">
+    <!-- New Goal Modal -->
+    <div class="modal hidden" id="modalGoal" role="dialog" aria-modal="true" aria-labelledby="modalGoalTitle">
+      <div class="modal-head">
+        <h3 id="modalGoalTitle">Create New Goal</h3>
+        <button class="icon-btn modal-close" type="button" aria-label="Close"><span data-ico="x"></span></button>
+      </div>
+      <form id="formNewGoal" class="modal-form">
+        <div class="field">
+          <label for="ngTitle">Goal Title</label>
+          <input id="ngTitle" type="text" placeholder="e.g. Harden authentication & add integration tests" required />
+        </div>
+        <div class="field">
+          <label for="ngBrief">Brief &amp; Constraints</label>
+          <textarea id="ngBrief" rows="4" placeholder="Scope, acceptance criteria, verify commands, constraints…"></textarea>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="ngProject">Project</label>
+            <input id="ngProject" type="text" list="projectDatalist" placeholder="default" />
+            <datalist id="projectDatalist"></datalist>
+          </div>
+          <div class="field">
+            <label for="ngWorkdir">Working Directory (optional)</label>
+            <input id="ngWorkdir" type="text" placeholder="/path/to/repo" />
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="ngAutonomy">Autonomy</label>
+            <select id="ngAutonomy">
+              <option value="">Default</option>
+              <option value="autonomous">autonomous</option>
+              <option value="balanced">balanced</option>
+              <option value="supervised">supervised</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="ngCostMode">Cost Mode</label>
+            <select id="ngCostMode">
+              <option value="">Default</option>
+              <option value="balanced">balanced</option>
+              <option value="eco">eco</option>
+              <option value="quality">quality</option>
+            </select>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn btn-secondary modal-close" type="button">Cancel</button>
+          <button class="btn btn-primary" type="submit">Create Goal</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- New / Edit Project Modal -->
+    <div class="modal hidden" id="modalProject" role="dialog" aria-modal="true" aria-labelledby="modalProjectTitle">
+      <div class="modal-head">
+        <h3 id="modalProjectTitle">New Project</h3>
+        <button class="icon-btn modal-close" type="button" aria-label="Close"><span data-ico="x"></span></button>
+      </div>
+      <form id="formNewProject" class="modal-form">
+        <input id="npAction" type="hidden" value="add" />
+        <div class="field-row">
+          <div class="field">
+            <label for="npName">Project Name</label>
+            <input id="npName" type="text" placeholder="my-service" required />
+          </div>
+          <div class="field">
+            <label for="npWorkdir">Working Directory</label>
+            <input id="npWorkdir" type="text" placeholder="/path/to/repo" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="npDesc">Description</label>
+          <input id="npDesc" type="text" placeholder="Short description of this workspace" />
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="npAutonomy">Autonomy</label>
+            <select id="npAutonomy">
+              <option value="autonomous">autonomous</option>
+              <option value="balanced">balanced</option>
+              <option value="supervised">supervised</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="npCostMode">Cost Mode</label>
+            <select id="npCostMode">
+              <option value="balanced">balanced</option>
+              <option value="eco">eco</option>
+              <option value="quality">quality</option>
+            </select>
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="npBudget">Budget (USD)</label>
+            <input id="npBudget" type="number" step="0.01" min="0" placeholder="Optional" />
+          </div>
+          <div class="field">
+            <label for="npSlots">Max Slots</label>
+            <input id="npSlots" type="number" step="1" min="1" placeholder="Optional" />
+          </div>
+        </div>
+        <label class="checkbox-inline">
+          <input id="npPaused" type="checkbox" />
+          <span>Paused (do not claim tasks from this project)</span>
+        </label>
+        <div class="modal-foot">
+          <button class="btn btn-secondary modal-close" type="button">Cancel</button>
+          <button class="btn btn-primary" type="submit" id="npSubmitBtn">Save Project</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- New Task Modal -->
+    <div class="modal hidden" id="modalTask" role="dialog" aria-modal="true" aria-labelledby="modalTaskTitle">
+      <div class="modal-head">
+        <h3 id="modalTaskTitle">Create New Task</h3>
+        <button class="icon-btn modal-close" type="button" aria-label="Close"><span data-ico="x"></span></button>
+      </div>
+      <form id="formNewTask" class="modal-form">
+        <div class="field">
+          <label for="ntTitle">Task Title</label>
+          <input id="ntTitle" type="text" placeholder="e.g. Implement rate-limiter middleware" required />
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="ntProject">Project</label>
+            <input id="ntProject" type="text" list="projectDatalist" placeholder="default" />
+          </div>
+          <div class="field">
+            <label for="ntGoal">Parent Goal</label>
+            <select id="ntGoal">
+              <option value="">None</option>
+            </select>
+          </div>
+        </div>
+        <div class="field-row three">
+          <div class="field">
+            <label for="ntType">Type</label>
+            <select id="ntType">
+              <option value="code">code</option>
+              <option value="plan">plan</option>
+              <option value="research">research</option>
+              <option value="review">review</option>
+              <option value="release">release</option>
+              <option value="cmd">cmd</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="ntComplexity">Complexity</label>
+            <select id="ntComplexity">
+              <option value="standard">standard</option>
+              <option value="trivial">trivial</option>
+              <option value="hard">hard</option>
+              <option value="critical">critical</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="ntPriority">Priority</label>
+            <input id="ntPriority" type="number" value="0" step="1" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="ntBody">Instructions / Body (Markdown)</label>
+          <textarea id="ntBody" rows="4" placeholder="Detailed execution requirements, files to touch, edge cases…"></textarea>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="ntDep">Dependencies (comma-separated task IDs)</label>
+            <input id="ntDep" type="text" placeholder="t_abc123, t_def456" />
+          </div>
+          <div class="field">
+            <label for="ntVerify">Verify Command</label>
+            <input id="ntVerify" type="text" placeholder="pytest -q" />
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="ntCmd">Shell Command (for cmd tasks)</label>
+            <input id="ntCmd" type="text" placeholder="Optional shell command" />
+          </div>
+          <div class="field">
+            <label for="ntRoutePin">Route Pin</label>
+            <input id="ntRoutePin" type="text" placeholder="Optional route_key" />
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn btn-secondary modal-close" type="button">Cancel</button>
+          <button class="btn btn-primary" type="submit">Create Task</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Command Palette (Cmd+K / Ctrl+K) -->
+  <div class="cmd-backdrop hidden" id="cmdBackdrop">
+    <div class="cmd-palette" id="cmdPalette" role="dialog" aria-modal="true" aria-label="Command Palette">
+      <div class="cmd-input-row">
+        <span data-ico="search"></span>
+        <input id="cmdInput" type="text" placeholder="Jump to view, task, goal, project, or action…" autocomplete="off" />
+        <kbd>ESC</kbd>
+      </div>
+      <div class="cmd-results" id="cmdResults"></div>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

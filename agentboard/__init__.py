@@ -1,2 +1,3 @@
-"""agentboard: a self-hosted task board for AI agents, with a runner, intelligence tiers, and quota tracking."""
-__version__ = "0.1.0"
+"""AgentBoard: autonomous agent orchestration with a built-in Overseer and adaptive routing."""
+
+__version__ = "2.0.0"

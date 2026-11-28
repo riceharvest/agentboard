@@ -4,25 +4,23 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentboard"
-version = "0.2.0"
-description = "Self-hosted task board for AI coding agents: runner, intelligence tiers, quota tracking, messaging, watchers, GitHub sync."
+version = "2.0.0"
+description = "Agent-driven orchestration and project management tool with a built-in Overseer, adaptive routing, and isolated task execution."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 dependencies = []
-keywords = ["agents", "claude-code", "kanban", "task-queue", "mcp", "llm"]
+keywords = ["agents", "orchestration", "overseer", "task-dag", "mcp", "llm"]
 
 [project.scripts]
-# `_entry` checks the checkout for unresolved merge-conflict markers before importing `cli` (which is the file such a
-# merge breaks): `ab` then reports the cause and exits 2 instead of dying in SyntaxError. `cli:main` stays importable.
 ab = "agentboard._entry:main"
 agentboard = "agentboard._entry:main"
 
 [project.urls]
 Homepage = "https://github.com/riceharvest/agentboard"
 
-[tool.setuptools]
-packages = ["agentboard"]
+[tool.setuptools.packages.find]
+include = ["agentboard*"]
 
 [tool.setuptools.package-data]
-agentboard = ["GUIDE.md", "snapshot.schema.json"]
+agentboard = ["prompts/*.md", "packs/*", "web/*.html"]

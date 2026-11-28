@@ -112,6 +112,12 @@ def _usage_report(conn: sqlite3.Connection, now_ts: float) -> dict[str, Any]:
             and (plan_age is None or plan_age <= quota.PLAN_TTL_S)
             and quota.claude_plan_pct is quota._DEFAULT_CLAUDE_PLAN_PCT
         )
+        agy_data, agy_age = quota.stored_agy_plan(conn)
+        use_cached_agy = (
+            agy_data is not None
+            and (agy_age is None or agy_age <= quota.PLAN_TTL_S)
+            and quota.agy_plan_pct is quota._DEFAULT_AGY_PLAN_PCT
+        )
         for item in raw_buckets:
             row = dict(item)
             bname = str(row.get("bucket") or "")
@@ -119,6 +125,8 @@ def _usage_report(conn: sqlite3.Connection, now_ts: float) -> dict[str, Any]:
             try:
                 if bname == "claude-sub" and use_cached_plan:
                     wins = quota.provider_windows(conn, bname, cap=cap, plan=plan_data, now=now_ts)
+                elif bname in quota.AGY_BUCKETS and use_cached_agy:
+                    wins = quota.provider_windows(conn, bname, cap=cap, plan=agy_data, now=now_ts)
                 else:
                     wins = quota.provider_windows(conn, bname, cap=cap, now=now_ts)
             except Exception:

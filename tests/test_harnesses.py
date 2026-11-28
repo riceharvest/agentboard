@@ -21,6 +21,7 @@ import pytest
 from agentboard.core import config, db
 from agentboard.harnesses import (
     ADAPTERS,
+    DEFAULT_AGENT_GUARD,
     Candidate,
     Endpoint,
     EndpointUnsupported,
@@ -49,6 +50,7 @@ from agentboard.harnesses import (
     probe_hermes_log,
     stop_banner,
     stop_hermes_gateway,
+    strip_custom_agent_args,
     yield_active,
 )
 from agentboard.harnesses.base import _finish, _strip_agent_code
@@ -223,6 +225,9 @@ def test_all_twelve_adapters_registered_and_command_parse(tmp_path: Path, monkey
     res = ag.parse(0, json.dumps({"status": "SUCCESS", "response": "hi", "conversation_id": "c1", "usage": {"input_tokens": 4, "output_tokens": 2}}), "")
     assert res.ok and res.text == "hi" and res.session_id == "c1"
     assert ag.bucket("Claude Sonnet") == "agy-claude-gpt"
+    assert ag.bucket("GPT-OSS 120B") == "agy-claude-gpt"
+    assert ag.bucket("Gemini 4 Argon") == "agy-gemini"
+    assert ag.bucket("Gemini 4 Neon") == "agy-gemini"
 
     # 4. Gemini
     gm = ADAPTERS["gemini"]
@@ -590,3 +595,53 @@ def test_managed_lifecycle_and_probe(conn: sqlite3.Connection, tmp_path: Path) -
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_agy_custom_agent_quota_burn_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AB_AGY_ALLOW_CUSTOM_AGENT", raising=False)
+    ag = ADAPTERS["agy"]
+
+    cleaned = strip_custom_agent_args(
+        [
+            "--agent",
+            "custom-coder",
+            "--agent=other",
+            "-agent",
+            "legacy",
+            "-agent=legacy2",
+            "--settings",
+            '{"agent":"custom","mode":"auto"}',
+            '--settings={"agent":"x","k":1}',
+            "--mode",
+            "auto",
+        ]
+    )
+    assert "--agent" not in cleaned and "-agent" not in cleaned
+    assert not any(a.startswith(("--agent=", "-agent=")) for a in cleaned)
+    assert cleaned[-2:] == ["--mode", "auto"]
+    assert json.loads(cleaned[1]) == {"mode": "auto"}
+    assert json.loads(cleaned[2].split("=", 1)[1]) == {"k": 1}
+
+    cmd, env = ag.build(
+        "fix the bug",
+        Candidate("agy", "gemini-4-argon", "high"),
+        extra=["--agent", "coder", "--agent=reviewer", "--mode", "auto"],
+    )
+    assert env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "1"
+    assert "--agent" not in cmd and not any(a.startswith("--agent=") for a in cmd)
+    assert "--model" in cmd and "gemini-4-argon" in cmd
+    assert "--effort" in cmd and "high" in cmd
+    assert "--mode" in cmd and "auto" in cmd
+    prompt = cmd[cmd.index("-p") + 1]
+    assert DEFAULT_AGENT_GUARD in prompt and "fix the bug" in prompt
+
+    # Guard is not duplicated when already present in the brief
+    cmd2 = ag.command(prompt, effort="medium", extra=["--effort", "low"])
+    assert cmd2[cmd2.index("-p") + 1].count(DEFAULT_AGENT_GUARD) == 1
+    assert cmd2.count("--effort") == 1 and "low" in cmd2
+
+    # Explicit opt-out allows custom agents
+    monkeypatch.setenv("AB_AGY_ALLOW_CUSTOM_AGENT", "1")
+    cmd3, _ = ag.build("fix", Candidate("agy", "m"), extra=["--agent", "coder"])
+    assert "--agent" in cmd3 and "coder" in cmd3
+    assert DEFAULT_AGENT_GUARD not in cmd3[cmd3.index("-p") + 1]

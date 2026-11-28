@@ -260,6 +260,12 @@ def _quotas_report_safe(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         and (plan_age is None or plan_age <= quota.PLAN_TTL_S)
         and quota.claude_plan_pct is quota._DEFAULT_CLAUDE_PLAN_PCT
     )
+    agy_data, agy_age = quota.stored_agy_plan(conn)
+    use_cached_agy = (
+        agy_data is not None
+        and (agy_age is None or agy_age <= quota.PLAN_TTL_S)
+        and quota.agy_plan_pct is quota._DEFAULT_AGY_PLAN_PCT
+    )
     out: list[dict[str, Any]] = []
     for item in raw_buckets:
         bucket = str(item.get("bucket") or "")
@@ -269,6 +275,8 @@ def _quotas_report_safe(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         try:
             if bucket == "claude-sub" and use_cached_plan:
                 raw_wins = quota.provider_windows(conn, bucket, cap=cap, plan=plan_data)
+            elif bucket in quota.AGY_BUCKETS and use_cached_agy:
+                raw_wins = quota.provider_windows(conn, bucket, cap=cap, plan=agy_data)
             else:
                 raw_wins = quota.provider_windows(conn, bucket, cap=cap)
         except Exception:

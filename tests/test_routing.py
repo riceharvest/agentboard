@@ -536,3 +536,114 @@ def test_plan_guards_caps_and_aimd_pacer(conn: sqlite3.Connection, monkeypatch: 
 
     rep = quota.buckets_report(conn)
     assert any(r["bucket"] == "aimd-b" for r in rep)
+
+
+def test_agy_usage_parsing_windows_and_caps(conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
+    sample_usage = {
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {
+                                "id": "gemini-weekly",
+                                "window": "weekly",
+                                "remaining_fraction": 0.15,
+                                "reset_time": "2099-01-08T00:00:00Z",
+                            },
+                            {
+                                "id": "gemini-5h",
+                                "window": "5h",
+                                "remaining_fraction": 0.20,
+                                "reset_time": "2099-01-01T05:00:00Z",
+                            },
+                        ],
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {
+                                "id": "3p-weekly",
+                                "window": "weekly",
+                                "remaining_fraction": 1.0,
+                                "reset_time": "2099-01-07T06:00:00Z",
+                            },
+                            {
+                                "id": "3p-5h",
+                                "window": "5h",
+                                "remaining_fraction": 1.0,
+                                "reset_time": "1970-01-01T00:00:00Z",
+                            },
+                        ],
+                    },
+                ]
+            },
+        },
+    }
+
+    parsed = quota.parse_agy_usage(json.dumps(sample_usage))
+    assert parsed is not None
+    assert parsed["agy-gemini"]["five_hour"] == 80.0
+    assert parsed["agy-gemini"]["seven_day"] == 85.0
+    assert parsed["agy-gemini"]["five_hour_resets"] == "2099-01-01T05:00:00Z"
+    assert parsed["agy-claude-gpt"]["five_hour"] == 0.0
+    assert parsed["agy-claude-gpt"]["five_hour_resets"] is None
+    assert parsed["agy-claude-gpt"]["seven_day"] == 0.0
+    assert parsed["agy-claude-gpt"]["seven_day_resets"] == "2099-01-07T06:00:00Z"
+
+    # Subprocess path sets AGY_CLI_DISABLE_AUTO_UPDATE=1 and caches cleanly
+    quota._AGY.update(ts=0.0, data=None, fetched=0.0, persisted=0.0, tried=0.0, persisted_data=None)
+    calls: list[dict[str, object]] = []
+
+    def fake_run(cmd, **kw):
+        calls.append({"cmd": cmd, "env": kw.get("env")})
+        return type("P", (), {"returncode": 0, "stdout": json.dumps(sample_usage), "stderr": ""})()
+
+    monkeypatch.setattr("shutil.which", lambda b: "/usr/bin/agy" if b == "agy" else None)
+    monkeypatch.setattr("subprocess.run", fake_run)
+    live = quota.agy_plan_pct()
+    assert live == parsed
+    assert len(calls) == 1
+    assert calls[0]["cmd"] == ["agy", "-p", "/usage", "--output-format", "json"]
+    assert calls[0]["env"]["AGY_CLI_DISABLE_AUTO_UPDATE"] == "1"
+    # Cached hit does not spawn again
+    assert quota.agy_plan_pct() == parsed
+    assert len(calls) == 1
+
+    # Wire caps on agy-gemini and verify refresh_plan, provider_windows, cap_status, and buckets_report
+    set_cfg(
+        conn,
+        "caps",
+        {
+            "agy-gemini": {"max_5h_pct": 75, "max_7d_pct": 90},
+            "agy-claude-gpt": {"max_5h_pct": 80, "max_7d_pct": 90},
+        },
+    )
+    monkeypatch.setattr(quota, "agy_plan_pct", lambda: parsed)
+    monkeypatch.setattr(quota, "claude_plan_pct", lambda: {"five_hour": 5.0, "seven_day": 5.0})
+
+    quota.refresh_plan(conn)
+    stored, age = quota.stored_agy_plan(conn)
+    assert stored == parsed and age is not None and age < 10.0
+
+    # agy-gemini hits its 5h cap (80% >= 75%), while agy-claude-gpt is well under (0% < 80%)
+    g_reason = quota.cap_status(conn, "agy-gemini")
+    assert g_reason is not None and "5h usage 80% >= 75%" in g_reason
+    assert quota.cap_status(conn, "agy-claude-gpt") is None
+
+    # Weekly cap check on agy-gemini
+    set_cfg(conn, "caps", {"agy-gemini": {"max_5h_pct": 95, "max_7d_pct": 80}})
+    w_reason = quota.cap_status(conn, "agy-gemini")
+    assert w_reason is not None and "weekly usage 85% >= 80%" in w_reason
+
+    wins = quota.provider_windows(conn, "agy-gemini")
+    assert [w["name"] for w in wins] == ["5h", "7d"]
+    assert wins[0]["used"] == 80.0 and wins[1]["used"] == 85.0
+
+    rep_buckets = {r["bucket"]: r for r in quota.buckets_report(conn)}
+    assert "agy-gemini" in rep_buckets and "agy-claude-gpt" in rep_buckets
+    assert rep_buckets["agy-gemini"]["cap_hit"] is not None
+    assert rep_buckets["agy-claude-gpt"]["cap_hit"] is None

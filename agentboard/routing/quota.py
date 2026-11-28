@@ -4,7 +4,9 @@ from __future__ import annotations
 import glob
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -24,8 +26,17 @@ RUN_PROFILE_PREFIX = "ab-run-"
 PACE_KEYS = ("pace_lead_h", "pace_7d_lead_h")
 FIELDS = ("input", "output", "cache_read", "cache_write", "reasoning")
 GO_WINDOWS = (("rolling", "5h", 5 * 3600.0), ("weekly", "7d", 7 * 86400.0), ("monthly", "30d", 30 * 86400.0))
+AGY_BUCKETS = ("agy-gemini", "agy-claude-gpt")
 
 _PLAN: dict[str, Any] = {
+    "ts": 0.0,
+    "data": None,
+    "fetched": 0.0,
+    "persisted": 0.0,
+    "tried": 0.0,
+    "persisted_data": None,
+}
+_AGY: dict[str, Any] = {
     "ts": 0.0,
     "data": None,
     "fetched": 0.0,
@@ -584,6 +595,119 @@ def claude_plan_pct() -> dict[str, Any] | None:
 _DEFAULT_CLAUDE_PLAN_PCT = claude_plan_pct
 
 
+def parse_agy_usage(raw: str | dict[str, Any]) -> dict[str, dict[str, Any]] | None:
+    """Parse `agy -p /usage --output-format json` into `{'agy-gemini': ..., 'agy-claude-gpt': ...}`."""
+    doc: dict[str, Any] | None = None
+    if isinstance(raw, dict):
+        doc = raw
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if s:
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    doc = parsed
+            except ValueError:
+                for line in s.splitlines():
+                    line = line.strip()
+                    if line.startswith("{"):
+                        try:
+                            parsed = json.loads(line)
+                            if isinstance(parsed, dict) and ("command" in parsed or "groups" in parsed):
+                                doc = parsed
+                        except ValueError:
+                            continue
+    if not isinstance(doc, dict):
+        return None
+    cmd = doc.get("command")
+    data = cmd.get("data") if isinstance(cmd, dict) else doc.get("data")
+    groups = data.get("groups") if isinstance(data, dict) else doc.get("groups")
+    if not isinstance(groups, list):
+        return None
+
+    out: dict[str, dict[str, Any]] = {}
+    for grp in groups:
+        if not isinstance(grp, dict):
+            continue
+        gname = str(grp.get("name") or "").lower()
+        buckets = grp.get("buckets")
+        if not isinstance(buckets, list):
+            continue
+        if any(k in gname for k in ("claude", "gpt", "3p")):
+            bkey = "agy-claude-gpt"
+        elif "gemini" in gname:
+            bkey = "agy-gemini"
+        else:
+            ids = " ".join(str(b.get("id") or "").lower() for b in buckets if isinstance(b, dict))
+            if "3p-" in ids:
+                bkey = "agy-claude-gpt"
+            elif "gemini-" in ids:
+                bkey = "agy-gemini"
+            else:
+                continue
+
+        entry: dict[str, Any] = {}
+        for b in buckets:
+            if not isinstance(b, dict):
+                continue
+            rem_raw = b.get("remaining_fraction")
+            if rem_raw is None:
+                continue
+            try:
+                rem = max(0.0, min(1.0, float(rem_raw)))
+            except (TypeError, ValueError):
+                continue
+            used_pct = round((1.0 - rem) * 100.0, 2)
+            reset_raw = b.get("reset_time")
+            reset_ts = _iso(reset_raw)
+            reset_val = str(reset_raw) if (reset_raw and reset_ts is not None and reset_ts > 86400.0) else None
+            win = str(b.get("window") or "").lower()
+            bid = str(b.get("id") or "").lower()
+            if win == "5h" or bid.endswith("-5h"):
+                entry["five_hour"] = used_pct
+                entry["five_hour_resets"] = reset_val
+            elif win in ("weekly", "7d") or bid.endswith("-weekly"):
+                entry["seven_day"] = used_pct
+                entry["seven_day_resets"] = reset_val
+        if entry:
+            out[bkey] = entry
+    return out or None
+
+
+def agy_plan_pct() -> dict[str, dict[str, Any]] | None:
+    """Antigravity CLI quota utilization per bucket via `agy -p /usage --output-format json` (0 tokens)."""
+    now = time.time()
+    if _AGY["data"] is not None and now - _AGY["ts"] < PLAN_TTL_S:
+        return _AGY["data"]
+    if not shutil.which("agy") or (_AGY["data"] is None and now - _AGY.get("tried", 0.0) < 30.0):
+        return _AGY["data"]
+    _AGY["tried"] = now
+    try:
+        env = {**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "1"}
+        proc = subprocess.run(
+            ["agy", "-p", "/usage", "--output-format", "json"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            stdin=subprocess.DEVNULL,
+            env=env,
+        )
+        parsed = parse_agy_usage(proc.stdout) if proc.returncode == 0 else None
+        if parsed is None:
+            raise ValueError("empty or unparseable agy /usage output")
+        _AGY["data"] = parsed
+        _AGY["ts"] = _AGY["fetched"] = now
+    except Exception:
+        if _AGY["data"] is not None and now - _AGY["ts"] > PLAN_STALE_S:
+            _AGY["data"] = None
+        elif _AGY["data"] is not None:
+            _AGY["ts"] = now - PLAN_TTL_S + 30.0
+    return _AGY["data"]
+
+
+_DEFAULT_AGY_PLAN_PCT = agy_plan_pct
+
+
 def opencode_go_usage() -> dict[str, Any] | None:
     """OpenCode Go allowance: {'rolling'|'weekly'|'monthly': {'percent', 'limited', 'resets_at'}} or None."""
     now = time.time()
@@ -731,13 +855,40 @@ def persist_plan(conn: sqlite3.Connection, p: dict[str, Any] | None = None) -> N
     _PLAN["persisted_data"] = dict(data)
 
 
+def persist_agy_plan(conn: sqlite3.Connection, p: dict[str, dict[str, Any]] | None = None) -> None:
+    data = p if p is not None else _AGY["data"]
+    if data is None:
+        return
+    t = _AGY["fetched"] or time.time()
+    if data == _AGY.get("persisted_data") and t - _AGY["persisted"] < PLAN_TTL_S:
+        return
+    kv_set(conn, "_agy_plan", {"data": data, "ts": t})
+    _AGY["persisted"] = t
+    _AGY["persisted_data"] = {k: dict(v) for k, v in data.items()}
+
+
+def _has_agy_route(conn: sqlite3.Connection) -> bool:
+    row = conn.execute("SELECT 1 FROM routes WHERE harness='agy' AND enabled=1 LIMIT 1").fetchone()
+    return row is not None
+
+
 def refresh_plan(conn: sqlite3.Connection) -> None:
     """Read provider plan/rate-limit utilization when configured and persist in `kv`."""
     caps = get_cfg(conn, "caps") or {}
-    if claude_plan_pct is not _DEFAULT_CLAUDE_PLAN_PCT or any(uses_plan(c) for c in caps.values()):
+    if claude_plan_pct is not _DEFAULT_CLAUDE_PLAN_PCT or any(
+        uses_plan(c) for b, c in caps.items() if b not in AGY_BUCKETS
+    ):
         p = claude_plan_pct()
         if p is not None:
             persist_plan(conn, p)
+    if (
+        agy_plan_pct is not _DEFAULT_AGY_PLAN_PCT
+        or any(uses_plan(caps.get(b)) for b in AGY_BUCKETS)
+        or _has_agy_route(conn)
+    ):
+        ap = agy_plan_pct()
+        if ap is not None:
+            persist_agy_plan(conn, ap)
     if codex_rate_limits is not _DEFAULT_CODEX_RATE_LIMITS or any((c or {}).get("pace_lead_h") is not None for c in caps.values()):
         cw = codex_rate_limits()
         if cw is not None:
@@ -750,6 +901,17 @@ def stored_plan(conn: sqlite3.Connection) -> tuple[dict[str, Any] | None, float 
     if not isinstance(j, dict):
         return None, None
     return j.get("data"), max(0.0, time.time() - float(j.get("ts") or 0.0))
+
+
+def stored_agy_plan(conn: sqlite3.Connection) -> tuple[dict[str, dict[str, Any]] | None, float | None]:
+    """Return `(agy_plan_by_bucket, age_seconds)` from `kv._agy_plan` without invoking `agy`."""
+    j = kv_get(conn, "_agy_plan")
+    if not isinstance(j, dict):
+        return None, None
+    data = j.get("data")
+    if not isinstance(data, dict):
+        return None, None
+    return data, max(0.0, time.time() - float(j.get("ts") or 0.0))
 
 
 def stored_codex(conn: sqlite3.Connection) -> tuple[list[dict[str, Any]] | None, float | None]:
@@ -864,6 +1026,69 @@ def recent_run_cost(conn: sqlite3.Connection, bucket: str, now: float | None = N
     return (sum(pos) / len(pos)) if pos else PRIOR_RUN_COST
 
 
+def _plan_to_windows(p: dict[str, Any], cap: dict[str, Any], now: float) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if p.get("five_hour") is not None:
+        w_s = 5 * 3600.0
+        out.append(
+            {
+                "name": "5h",
+                "used": float(p["five_hour"]),
+                "window_s": w_s,
+                "resets_at": _parse_reset_ts(p.get("five_hour_resets"), now + w_s / 2.0),
+                "max_pct": float(cap["max_5h_pct"]) if cap.get("max_5h_pct") is not None else 100.0,
+                "lead_h": float(cap["pace_lead_h"]) if cap.get("pace_lead_h") is not None else 0.0,
+                "hard_pace": cap.get("pace_lead_h") is not None,
+            }
+        )
+    if p.get("seven_day") is not None and not skip_7d(cap, now):
+        w_s = 7 * 86400.0
+        lead_h = (
+            float(cap["pace_7d_lead_h"])
+            if cap.get("pace_7d_lead_h") is not None
+            else float(cap["pace_lead_h"])
+            if cap.get("pace_lead_h") is not None
+            else 0.0
+        )
+        out.append(
+            {
+                "name": "7d",
+                "used": float(p["seven_day"]),
+                "window_s": w_s,
+                "resets_at": _parse_reset_ts(p.get("seven_day_resets"), now + w_s / 2.0),
+                "max_pct": float(cap["max_7d_pct"]) if cap.get("max_7d_pct") is not None else 100.0,
+                "lead_h": lead_h,
+                "hard_pace": cap.get("pace_7d_lead_h") is not None or cap.get("pace_lead_h") is not None,
+            }
+        )
+    return out
+
+
+def _resolve_agy_bucket_plan(
+    conn: sqlite3.Connection,
+    bucket: str,
+    cap: dict[str, Any],
+    plan: Any,
+) -> dict[str, Any] | None:
+    if plan is _LIVE:
+        ap = None
+        if agy_plan_pct is not _DEFAULT_AGY_PLAN_PCT or uses_plan(cap):
+            ap = agy_plan_pct()
+        if ap is None:
+            raw, age = stored_agy_plan(conn)
+            if raw and (age is None or age <= PLAN_STALE_S):
+                ap = raw
+        if isinstance(ap, dict):
+            bp = ap.get(bucket)
+            return bp if isinstance(bp, dict) else None
+        return None
+    if isinstance(plan, dict):
+        if bucket in plan and isinstance(plan[bucket], dict):
+            return plan[bucket]
+        return plan
+    return None
+
+
 def provider_windows(
     conn: sqlite3.Connection,
     bucket: str,
@@ -886,43 +1111,10 @@ def provider_windows(
                     p = raw
         else:
             p = plan
-        if not p:
-            return []
-        out: list[dict[str, Any]] = []
-        if p.get("five_hour") is not None:
-            w_s = 5 * 3600.0
-            out.append(
-                {
-                    "name": "5h",
-                    "used": float(p["five_hour"]),
-                    "window_s": w_s,
-                    "resets_at": _parse_reset_ts(p.get("five_hour_resets"), now + w_s / 2.0),
-                    "max_pct": float(cap["max_5h_pct"]) if cap.get("max_5h_pct") is not None else 100.0,
-                    "lead_h": float(cap["pace_lead_h"]) if cap.get("pace_lead_h") is not None else 0.0,
-                    "hard_pace": cap.get("pace_lead_h") is not None,
-                }
-            )
-        if p.get("seven_day") is not None and not skip_7d(cap, now):
-            w_s = 7 * 86400.0
-            lead_h = (
-                float(cap["pace_7d_lead_h"])
-                if cap.get("pace_7d_lead_h") is not None
-                else float(cap["pace_lead_h"])
-                if cap.get("pace_lead_h") is not None
-                else 0.0
-            )
-            out.append(
-                {
-                    "name": "7d",
-                    "used": float(p["seven_day"]),
-                    "window_s": w_s,
-                    "resets_at": _parse_reset_ts(p.get("seven_day_resets"), now + w_s / 2.0),
-                    "max_pct": float(cap["max_7d_pct"]) if cap.get("max_7d_pct") is not None else 100.0,
-                    "lead_h": lead_h,
-                    "hard_pace": cap.get("pace_7d_lead_h") is not None or cap.get("pace_lead_h") is not None,
-                }
-            )
-        return out
+        return _plan_to_windows(p, cap, now) if isinstance(p, dict) else []
+    if bucket in AGY_BUCKETS:
+        bp = _resolve_agy_bucket_plan(conn, bucket, cap, plan)
+        return _plan_to_windows(bp, cap, now) if isinstance(bp, dict) else []
     if bucket == "openai-codex":
         wins = None
         if plan is _LIVE and (codex_rate_limits is not _DEFAULT_CODEX_RATE_LIMITS or cap.get("pace_lead_h") is not None):
@@ -1177,9 +1369,15 @@ def cap_status(conn: sqlite3.Connection, bucket: str | None, plan: Any = _LIVE) 
     cap = effective_cap(conn, (get_cfg(conn, "caps") or {}).get(bucket))
     if not cap:
         return None
-    r = plan_status(cap) if plan is _LIVE else plan_reason(cap, plan)
-    if r:
-        return r
+    if bucket in AGY_BUCKETS:
+        bp = _resolve_agy_bucket_plan(conn, bucket, cap, plan)
+        r = plan_reason(cap, bp)
+        if r:
+            return r
+    else:
+        r = plan_status(cap) if plan is _LIVE else plan_reason(cap, plan)
+        if r:
+            return r
     if cap.get("provider") == "opencode-go":
         r = go_reason(cap)
         if r:
@@ -1225,6 +1423,13 @@ def buckets_report(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     names |= set(caps) | set(pstate)
     if claude_plan_pct is not _DEFAULT_CLAUDE_PLAN_PCT or stored_plan(conn)[0]:
         names.add("claude-sub")
+    agy_stored = stored_agy_plan(conn)[0]
+    if isinstance(agy_stored, dict):
+        names |= {k for k in agy_stored if k in AGY_BUCKETS}
+    elif agy_plan_pct is not _DEFAULT_AGY_PLAN_PCT:
+        ap = agy_plan_pct()
+        if isinstance(ap, dict):
+            names |= {k for k in ap if k in AGY_BUCKETS}
 
     cooldowns: dict[str, dict[str, Any]] = {}
     for r in conn.execute(

@@ -1,7 +1,7 @@
 """Harness adapters, endpoint overlays, managed local servers, and route discovery."""
 from __future__ import annotations
 
-from .agy import Agy
+from .agy import DEFAULT_AGENT_GUARD, Agy, strip_custom_agent_args
 from .base import (
     AUTH_RE,
     GATEWAY_UP_RE,
@@ -68,6 +68,7 @@ __all__ = [
     "Cline",
     "Codex",
     "Cursor",
+    "DEFAULT_AGENT_GUARD",
     "DeepSeek",
     "Endpoint",
     "EndpointUnsupported",
@@ -116,5 +117,6 @@ __all__ = [
     "resolve_args",
     "stop_banner",
     "stop_hermes_gateway",
+    "strip_custom_agent_args",
     "yield_active",
 ]

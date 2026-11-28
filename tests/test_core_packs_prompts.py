@@ -359,8 +359,18 @@ def test_prompts_layered_composition(tmp_path: Path) -> None:
         wake_reason="user_message",
     )
     assert overseer_prompt.startswith(composer.load_prompt_template("overseer"))
+    assert "## Response Style (Strict)" in overseer_prompt
     assert "Add auth" in overseer_prompt
     assert "2 active tasks" in overseer_prompt
+    assert "Reply directly to the user in 2-5 short lines max" in overseer_prompt
+    assert overseer_prompt.rindex("Reply directly to the user") > overseer_prompt.rindex("2 active tasks")
+
+    goal_wake_prompt = composer.compose_overseer_prompt("1 task", wake_reason="goal_created:g_12345678")
+    assert "Reply directly to the user in 2-5 short lines max" in goal_wake_prompt
+
+    bg_prompt = composer.compose_overseer_prompt("1 task retried", wake_reason="verify_failed:t_11111111")
+    assert "Background wake: if nothing needs the user's attention or decision, reply starting with [SILENT]" in bg_prompt
+    assert bg_prompt.rindex("Background wake:") > bg_prompt.rindex("1 task retried")
 
     reviewer_prompt = composer.compose_reviewer_prompt(
         models.Task(id="t_33333333", project="app", title="Review parser", type="review"),

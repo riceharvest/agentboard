@@ -713,3 +713,95 @@ def test_wake_parked_file_path_and_until(tmp_path: Path, monkeypatch: pytest.Mon
         assert db.get_task(conn, t_until.id).status == "done"
     finally:
         conn.close()
+
+
+def test_runner_background_overseer_suppresses_silent_replies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agentboard.overseer import engine as real_engine
+    from agentboard.overseer import journal as real_journal
+
+    ab_home = tmp_path / "ab_home"
+    monkeypatch.setenv("AB_HOME", str(ab_home))
+    script = _make_fake_harness_script(tmp_path)
+    _install_fake_siblings(monkeypatch, script)
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    monkeypatch.setenv("FAKE_TEXT", "[SILENT] Triaged verify failure cleanly.")
+
+    # Use the real overseer engine + fake subprocess run for background wake
+    monkeypatch.setitem(sys.modules, "agentboard.overseer.engine", real_engine)
+    monkeypatch.setattr(sys.modules["agentboard.overseer"], "engine", real_engine, raising=False)
+    monkeypatch.setattr(
+        sys.modules["agentboard.routing.router"],
+        "select_overseer_route",
+        lambda c, level="strong": (db.list_routes(c, enabled_only=True)[0], None),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        sys.modules["agentboard.harnesses.registry"],
+        "bucket_for",
+        lambda c, h, **kw: "fake",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        real_engine.subprocess,
+        "run",
+        lambda argv, **kw: types.SimpleNamespace(returncode=0, stdout="[SILENT] Triaged verify failure cleanly.", stderr=""),
+    )
+
+    conn = db.connect()
+    try:
+        config.set_cfg(conn, "min_free_gib", 0.0)
+        db.create_project(conn, "demo", workdir=str(tmp_path))
+        db.upsert_route(conn, "fake:m1", "fake", model="m1", bucket="fake")
+        g = db.create_goal(conn, "demo", "Keep clean")
+
+        r = runner.Runner(conn)
+        r.acquire(ab_home)
+        try:
+            launched = r._spawn_overseer_background({
+                "wake": True,
+                "level": "routine",
+                "reasons": ["verify_failed:t_1234"],
+                "project": "demo",
+                "goal_id": g.id,
+                "scope": f"goal:{g.id}",
+            })
+            assert launched is True
+            for th in list(r.overseer_threads):
+                th.join(timeout=3.0)
+
+            assert db.list_messages(conn, scope=f"goal:{g.id}") == []
+            entries = real_journal.recent_entries(conn, project="demo")
+            assert len(entries) == 1
+            assert entries[0]["summary"] == "Triaged verify failure cleanly."
+
+            # Also verify finalize() on an adopted scope='overseer' child filters [SILENT]
+            out_log = tmp_path / "overseer_adopted.out"
+            out_log.write_text("[SILENT] Adopted turn quiet\n", encoding="utf-8")
+            run_row = db.create_run(conn, task_id=None, scope="overseer", harness="fake", model="m1", bucket="fake")
+            ch = runner.Child(
+                run_id=int(run_row.id),
+                task_id=None,
+                owner="overseer#1",
+                harness="fake",
+                model="m1",
+                bucket="fake",
+                pid=999999,
+                start=None,
+                proc=None,
+                timeout_s=60.0,
+                workdir=str(tmp_path),
+                out_path=str(out_log),
+                err_path=None,
+                started=db.now(),
+                scope="overseer",
+            )
+            r.finalize(ch, 0)
+            finished = db.get_run(conn, run_row.id)
+            assert finished is not None
+            assert finished.outcome == "done"
+            assert finished.detail == "Adopted turn quiet"
+            assert db.list_messages(conn, scope="overseer") == []
+        finally:
+            r.release_lock()
+    finally:
+        conn.close()

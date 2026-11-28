@@ -390,7 +390,7 @@ def take_snapshot(
         "jobs": parked_jobs,
     }
 
-    # 5. Messages (last 100)
+    # 5. Messages (last 100, excluding task:* worker chatter)
     if project is not None:
         proj_scopes = ["overseer", f"project:{project}"] + [f"goal:{g['id']}" for g in goals]
         placeholders = ",".join("?" for _ in proj_scopes)
@@ -399,7 +399,9 @@ def take_snapshot(
             proj_scopes,
         ).fetchall()
     else:
-        msg_rows = conn.execute("SELECT * FROM messages ORDER BY id DESC LIMIT 100").fetchall()
+        msg_rows = conn.execute(
+            "SELECT * FROM messages WHERE scope='overseer' OR scope LIKE 'project:%' OR scope LIKE 'goal:%' ORDER BY id DESC LIMIT 100"
+        ).fetchall()
     messages = [
         {
             "id": int(m["id"]),

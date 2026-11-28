@@ -254,6 +254,17 @@ def compose_reviewer_prompt(
     return _join_layers(layers)
 
 
+def is_direct_user_wake(wake_reason: str) -> bool:
+    """Return True when a wake reason originates from a direct user message or goal intake."""
+    low = (wake_reason or "").strip().lower()
+    if not low:
+        return False
+    return any(
+        part.strip().startswith(("user_message", "goal_created"))
+        for part in low.split(";")
+    )
+
+
 def compose_overseer_prompt(
     digest: str,
     *,
@@ -297,4 +308,14 @@ def compose_overseer_prompt(
         layers.append(("Wake Reason", wake_reason.strip()))
 
     layers.append(("Live Digest", (digest or "").strip()))
+    if is_direct_user_wake(wake_reason):
+        layers.append((
+            "Response Requirement",
+            "Reply directly to the user in 2-5 short lines max (no essays, no tool narration, no filler).",
+        ))
+    else:
+        layers.append((
+            "Response Requirement",
+            "Background wake: if nothing needs the user's attention or decision, reply starting with [SILENT] <1-line journal note> so the user chat stays clean. Otherwise keep your update to 2-4 short lines max.",
+        ))
     return _join_layers(layers)

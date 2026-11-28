@@ -49,13 +49,19 @@ def test_web_server_full_api_and_static_assets(tmp_path: Path) -> None:
         assert code == 200
         assert "text/css" in hdrs.get("Content-Type", "")
         assert hdrs.get("Cache-Control") == "no-cache"
-        assert "--bg-canvas" in raw_css.decode("utf-8")
+        css_txt = raw_css.decode("utf-8")
+        assert "--bg-canvas" in css_txt
+        assert ".msg-expand-btn" in css_txt
 
         code, hdrs, raw_js = _http_raw(f"{base}/static/app.js")
         assert code == 200
         assert "javascript" in hdrs.get("Content-Type", "")
         assert hdrs.get("Cache-Control") == "no-cache"
         assert "renderMarkdown" in raw_js.decode("utf-8")
+        js_txt = raw_js.decode("utf-8")
+        assert "isVisibleChatMessage" in js_txt
+        assert "isLongChatMessage" in js_txt
+        assert "Show more" in js_txt and "Show less" in js_txt
 
         code, hdrs, raw_fav = _http_raw(f"{base}/favicon.ico")
         assert code == 200
@@ -176,8 +182,16 @@ def test_web_server_full_api_and_static_assets(tmp_path: Path) -> None:
             )
             db.finish_run(conn, run_obj.id, exit_code=0, outcome="agent_done", input=100, output=50, cost_usd=0.01)
             run_id = int(run_obj.id)
+            # Post task:* worker chatter on t2_id and verify snapshot excludes it even without project filter
+            db.post_message(conn, f"task:{t2_id}", "worker", "codex#1", "noisy worker chatter")
+            db.post_message(conn, "overseer", "overseer", "overseer", "All good.")
         finally:
             conn.close()
+
+        code, all_snap = _http_json(f"{base}/api/snapshot")
+        assert code == 200
+        assert all(not m["scope"].startswith("task:") for m in all_snap["messages"])
+        assert any(m["scope"] == "overseer" and m["body"] == "All good." for m in all_snap["messages"])
 
         code, show_res = _http_json(f"{base}/api/task/{t1_id}")
         assert code == 200

@@ -518,4 +518,57 @@ def test_digest_subscription_quotas_windows_and_cap_hits(conn, monkeypatch: pyte
 
     overseer_md = composer.load_prompt_template("overseer")
     assert "## Subscription Quotas & Pacing" in overseer_md
+    assert "## Response Style (Strict)" in overseer_md
+    assert "[SILENT]" in overseer_md
     assert "ab route caps set" in overseer_md
+
+
+def test_parse_overseer_reply_and_silent_suppression(conn) -> None:
+    assert engine.parse_overseer_reply("") == (None, "")
+    assert engine.parse_overseer_reply("   \n  ") == (None, "")
+    assert engine.parse_overseer_reply("[SILENT] Retried t_1111 after transient stall.") == (
+        None,
+        "Retried t_1111 after transient stall.",
+    )
+    assert engine.parse_overseer_reply("silent: Routed next wave.") == (None, "Routed next wave.")
+    assert engine.parse_overseer_reply("NO_REPLY") == (None, "")
+    assert engine.parse_overseer_reply("heartbeat_ok - all steady") == (None, "all steady")
+    assert engine.parse_overseer_reply(
+        "<thinking>checked state</thinking>\n[tool] ab status\n[SILENT] Triaged t_2222.",
+        is_background=True,
+    ) == (None, "Triaged t_2222.")
+    assert engine.parse_overseer_reply("[tool] ab status", is_background=True) == (None, "[tool] ab status")
+    assert engine.parse_overseer_reply("  Shipped t_1.\nTests green.  ") == (
+        "Shipped t_1.\nTests green.",
+        "Shipped t_1.",
+    )
+
+    db.create_project(conn, "quiet")
+    g = db.create_goal(conn, "quiet", "Keep running")
+    t = db.create_task(conn, "quiet", "Step 1", goal_id=g.id)
+
+    for reply_txt, expected_summary in (
+        ("[SILENT] Retried t_step1 cleanly.", "Retried t_step1 cleanly."),
+        ("NO_REPLY", "overseer turn (silent)"),
+        ("HEARTBEAT_OK: all tasks healthy", "all tasks healthy"),
+    ):
+        res = engine.run_overseer_turn(
+            conn,
+            scope=f"goal:{g.id}",
+            project="quiet",
+            goal_id=g.id,
+            wake_reason=f"verify_failed:{t.id}",
+            level="routine",
+            runner_fn=lambda p, r, w, txt=reply_txt: txt,
+        )
+        assert res["ok"] is True
+        assert res["silent"] is True
+        assert res["reply"] == ""
+        assert res["message"] is None
+        assert expected_summary in res["journal"]["summary"]
+
+    # Zero overseer chat messages were leaked to the goal conversation
+    assert db.list_messages(conn, scope=f"goal:{g.id}") == []
+    entries = journal.recent_entries(conn, project="quiet", limit=10)
+    assert len(entries) == 3
+    assert entries[0]["summary"] == "Retried t_step1 cleanly."

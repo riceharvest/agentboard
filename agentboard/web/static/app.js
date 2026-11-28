@@ -69,6 +69,7 @@
     cmdOpen: false,
     cmdIndex: 0,
     sseConnected: false,
+    expandedChatMsgs: new Set(),
   };
 
   let refreshTimer = null;
@@ -462,6 +463,22 @@
   }
 
   // ------------------------------------------------------------------ View 1: Overseer
+  const SILENT_MSG_RE = /^\s*(?:\*{1,2}|`)?(?:\[\s*SILENT\s*\]|SILENT\s*:|NO_REPLY\b|HEARTBEAT_OK\b)/i;
+
+  function isVisibleChatMessage(m) {
+    const scope = String(m.scope || "");
+    if (!(scope === "overseer" || scope.startsWith("project:") || scope.startsWith("goal:"))) {
+      return false;
+    }
+    const body = String(m.body || "").trim();
+    return !!body && !SILENT_MSG_RE.test(body);
+  }
+
+  function isLongChatMessage(body) {
+    const txt = String(body || "");
+    return txt.length > 650 || txt.split(/\r?\n/).length > 9;
+  }
+
   function renderOverseer(snap) {
     const r = snap.runner || {};
     const projMap = Object.fromEntries((snap.projects || []).map((p) => [p.name, p]));
@@ -540,10 +557,23 @@
     const pauseBtn = document.getElementById("btnChatPause");
     pauseBtn.innerHTML = `${ico(r.paused ? "play" : "pause")}<span>${r.paused ? "Resume" : "Pause"}</span>`;
 
-    // Messages
-    const scopeFilter = state.selectedGoalId ? `goal:${state.selectedGoalId}` : null;
+    // Messages: strictly exclude task:* chatter and [SILENT] / empty messages
+    const projectGoalScopes = new Set(
+      allGoals
+        .filter((g) => !state.selectedProject || g.project === state.selectedProject)
+        .map((g) => `goal:${g.id}`)
+    );
+    const exactScope = state.selectedGoalId
+      ? `goal:${state.selectedGoalId}`
+      : (state.selectedProject ? `project:${state.selectedProject}` : "overseer");
+
     const msgs = (snap.messages || []).filter((m) => {
-      if (scopeFilter) return m.scope === scopeFilter || m.scope === "overseer";
+      if (!isVisibleChatMessage(m)) return false;
+      const sc = String(m.scope || "");
+      if (state.selectedGoalId) return sc === exactScope;
+      if (state.selectedProject) {
+        return sc === exactScope || sc === "overseer" || projectGoalScopes.has(sc);
+      }
       return true;
     });
 
@@ -559,16 +589,26 @@
         </div>
       `;
     } else {
-      chatEl.innerHTML = msgs.map((m) => `
+      chatEl.innerHTML = msgs.map((m, idx) => {
+        const bodyStr = String(m.body || "");
+        const isLong = isLongChatMessage(bodyStr);
+        const msgKey = String(m.id ?? `${m.scope || "overseer"}:${m.ts || idx}:${idx}`);
+        const expanded = state.expandedChatMsgs.has(msgKey);
+        const showScopeBadge = m.scope && m.scope !== exactScope;
+        return `
         <article class="msg-card ${esc(m.role)}">
           <div class="msg-head">
             <span class="msg-author">${esc(m.author)}</span>
-            <span class="badge">${esc(m.scope)}</span>
+            ${showScopeBadge ? `<span class="badge">${esc(m.scope)}</span>` : ""}
             <span class="mono" style="margin-left:auto" title="${esc(fmtClock(m.ts))}">${fmtRelTime(m.ts)}</span>
           </div>
-          ${renderMarkdown(m.body)}
+          <div class="msg-body-wrap${isLong ? (expanded ? " expanded" : " collapsed") : ""}">
+            ${renderMarkdown(bodyStr)}
+          </div>
+          ${isLong ? `<button type="button" class="msg-expand-btn" data-toggle-msg="${esc(msgKey)}">${expanded ? "Show less" : "Show more"}</button>` : ""}
         </article>
-      `).join("");
+      `;
+      }).join("");
     }
 
     if (wasNearBottom || msgs.length !== lastChatCount) {
@@ -1639,6 +1679,15 @@
     document.getElementById("btnChatPause").addEventListener("click", () => {
       const paused = !!((state.snapshot || {}).runner || {}).paused;
       runCmd("sys.runner", { action: paused ? "resume" : "pause" }, paused ? "Runner resumed" : "Runner paused");
+    });
+
+    document.getElementById("chatLog").addEventListener("click", (e) => {
+      const toggleBtn = e.target.closest("[data-toggle-msg]");
+      if (!toggleBtn) return;
+      const key = toggleBtn.dataset.toggleMsg;
+      if (state.expandedChatMsgs.has(key)) state.expandedChatMsgs.delete(key);
+      else state.expandedChatMsgs.add(key);
+      if (state.snapshot) renderOverseer(state.snapshot);
     });
 
     document.getElementById("starterChips").addEventListener("click", (e) => {

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fcntl
+import inspect
 import json
 import os
 import re
@@ -588,13 +589,22 @@ class Runner:
         db_file = _db_file_for_conn(self.conn)
         reasons = wake_info.get("reasons") or []
         wake_reason = "; ".join(str(r) for r in reasons) if isinstance(reasons, list) else str(reasons)
-        kwargs = {
+        kwargs: dict[str, Any] = {
             "scope": wake_info.get("scope") or "overseer",
             "project": wake_info.get("project"),
             "goal_id": wake_info.get("goal_id"),
             "wake_reason": wake_reason,
             "level": wake_info.get("level") or "strong",
         }
+        try:
+            sig = inspect.signature(engine.run_overseer_turn)
+            accepts_bg = "is_background" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if accepts_bg:
+                kwargs["is_background"] = not composer.is_direct_user_wake(wake_reason)
+        except (TypeError, ValueError):
+            pass
 
         if not db_file:
             # In-memory test connection cannot be opened from another thread safely.
@@ -2164,6 +2174,7 @@ class Runner:
                 parked_by_me = bool(park) and not park.get("woken_at") and park.get("run") == ch.run_id
                 outcome: str
 
+                overseer_detail: str | None = None
                 if parked_by_me:
                     outcome = "parked"
                 elif res.error_kind in ("auth", "limit", "unavailable"):
@@ -2388,7 +2399,18 @@ class Runner:
                         outcome = "timeout" if ch.kill_reason == "timeout" else "failed"
                         self._fail_attempt(c, task, why, outcome)
                 else:
-                    if task is None:
+                    if task is None and ch.scope == "overseer":
+                        _, engine_mod = _lazy_overseer()
+                        raw_txt = res.text or ""
+                        if engine_mod is not None and hasattr(engine_mod, "parse_overseer_reply"):
+                            chat_text, summary = engine_mod.parse_overseer_reply(raw_txt, is_background=True)
+                        else:
+                            chat_text = raw_txt.strip() or None
+                            summary = (chat_text or "")[:240]
+                        outcome = "done" if res.ok else ("timeout" if ch.kill_reason == "timeout" else "failed")
+                        accepted = bool(res.ok)
+                        overseer_detail = chat_text or summary or res.error or ""
+                    elif task is None:
                         outcome = "task_gone"
                     elif task.status == "done":
                         outcome = "agent_done"
@@ -2400,9 +2422,13 @@ class Runner:
                         outcome = f"agent_{task.status}"
 
                 detail_txt = (
-                    vfail[1]
-                    if vfail
-                    else (verdict_fail or (res.error if not res.ok else res.text))
+                    overseer_detail
+                    if overseer_detail is not None
+                    else (
+                        vfail[1]
+                        if vfail
+                        else (verdict_fail or (res.error if not res.ok else res.text))
+                    )
                 )
                 db.finish_run(
                     c,

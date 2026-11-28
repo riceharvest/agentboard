@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -256,12 +257,59 @@ def _normalize_runner_fn_result(raw: Any) -> dict[str, Any]:
     }
 
 
+_THINK_BLOCK_RE = re.compile(
+    r"<(?:thinking|thought)>.*?</(?:thinking|thought)>",
+    re.IGNORECASE | re.DOTALL,
+)
+_SILENT_PREFIX_RE = re.compile(
+    r"^\s*(?:\*{1,2}|`)?(?:\[\s*SILENT\s*\]|SILENT\s*:|NO_REPLY\b|HEARTBEAT_OK\b)(?:\*{1,2}|`)?\s*[:\-–—]?\s*",
+    re.IGNORECASE,
+)
+_TOOL_NOISE_LINE_RE = re.compile(
+    r"^\s*(?:\[tool[^\]]*\]|Tool\s+(?:call|result|output)\s*:|\$\s+ab\b).*$",
+    re.IGNORECASE,
+)
+
+
 def _first_line_summary(text: str, limit: int = 240) -> str:
     for line in (text or "").splitlines():
         clean = line.strip()
         if clean:
             return clean[:limit]
     return ""
+
+
+def parse_overseer_reply(text: str, *, is_background: bool = False) -> tuple[str | None, str]:
+    """Classify and clean an Overseer reply into `(chat_text_or_none, journal_summary)`."""
+    raw = str(text or "").strip()
+    if not raw:
+        return None, ""
+
+    cleaned = _THINK_BLOCK_RE.sub("", raw).strip()
+    if not cleaned:
+        return None, ""
+
+    if is_background:
+        lines = cleaned.splitlines()
+        while lines and (not lines[0].strip() or _TOOL_NOISE_LINE_RE.match(lines[0])):
+            lines.pop(0)
+        cleaned = "\n".join(lines).strip()
+        if not cleaned:
+            return None, _first_line_summary(raw)
+
+    match = _SILENT_PREFIX_RE.match(cleaned)
+    if match:
+        remainder = cleaned[match.end():].strip()
+        return None, _first_line_summary(remainder)
+
+    if is_background:
+        for line in cleaned.splitlines():
+            line_match = _SILENT_PREFIX_RE.match(line)
+            if line_match:
+                remainder = line[line_match.end():].strip()
+                return None, _first_line_summary(remainder) or _first_line_summary(cleaned)
+
+    return cleaned, _first_line_summary(cleaned)
 
 
 def run_overseer_turn(
@@ -272,6 +320,7 @@ def run_overseer_turn(
     goal_id: str | None = None,
     wake_reason: str = "",
     level: str = "strong",
+    is_background: bool | None = None,
     runner_fn: RunnerFn | None = None,
 ) -> dict[str, Any]:
     """Execute one autonomous Overseer turn, persist reply + journal, and advance wake cursor."""
@@ -352,7 +401,14 @@ def run_overseer_turn(
             str(parsed.get("model") or (route.model if route else "fake") or ""),
             type("_FakeRes", (), parsed)(),
         )
-        summary = str(parsed.get("summary") or "").strip() or _first_line_summary(reply_text) or err_text or "overseer turn"
+        effective_bg = (not composer.is_direct_user_wake(wake_reason)) if is_background is None else bool(is_background)
+        chat_text, parsed_summary = parse_overseer_reply(reply_text, is_background=effective_bg)
+        summary = (
+            str(parsed.get("summary") or "").strip()
+            or parsed_summary
+            or err_text
+            or ("overseer turn (silent)" if reply_text and chat_text is None else "overseer turn")
+        )
         decisions = parsed.get("decisions") or ()
         actions = parsed.get("actions") or ()
     else:
@@ -367,6 +423,7 @@ def run_overseer_turn(
                 "route_key": None,
                 "run_id": None,
                 "reply": "",
+                "silent": False,
                 "message": None,
                 "journal": None,
                 "error": route_reason or "no overseer route available",
@@ -386,6 +443,7 @@ def run_overseer_turn(
                 "route_key": route.route_key,
                 "run_id": None,
                 "reply": "",
+                "silent": False,
                 "message": None,
                 "journal": None,
                 "error": f"unknown harness adapter: {route.harness}",
@@ -497,13 +555,19 @@ def run_overseer_turn(
             reset_at=getattr(res, "reset_at", None),
             error=err_text,
         )
-        summary = _first_line_summary(reply_text) or err_text or f"overseer turn ({route.route_key})"
+        effective_bg = (not composer.is_direct_user_wake(wake_reason)) if is_background is None else bool(is_background)
+        chat_text, parsed_summary = parse_overseer_reply(reply_text, is_background=effective_bg)
+        summary = (
+            parsed_summary
+            or err_text
+            or (f"overseer turn (silent, {route.route_key})" if reply_text and chat_text is None else f"overseer turn ({route.route_key})")
+        )
         decisions = ()
         actions = ()
 
     posted_msg = (
-        db.post_message(conn, scope, "overseer", "overseer", reply_text)
-        if reply_text
+        db.post_message(conn, scope, "overseer", "overseer", chat_text)
+        if chat_text
         else None
     )
     j_entry = journal.append_entry(
@@ -523,6 +587,7 @@ def run_overseer_turn(
             "level": level,
             "wake_reason": wake_reason,
             "ok": ok,
+            "silent": chat_text is None,
             "run_id": run_row.id,
             "route_key": route.route_key if route else None,
         },
@@ -540,7 +605,8 @@ def run_overseer_turn(
         "wake_reason": wake_reason,
         "route_key": route.route_key if route else None,
         "run_id": run_row.id,
-        "reply": reply_text,
+        "reply": chat_text or "",
+        "silent": chat_text is None,
         "message": posted_msg.to_dict() if posted_msg else None,
         "journal": j_entry,
         "error": err_text,

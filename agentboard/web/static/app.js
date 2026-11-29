@@ -388,7 +388,9 @@
     const r = snap.runner || {};
     const activeGoals = (snap.goals || []).filter((g) => g.status === "active").length;
     const openTasks = (snap.tasks || []).filter((t) => t.status === "open" || t.status === "claimed").length;
-    const liveRuns = (r.children || []).length;
+    // Count workers AND detached background jobs (park on pid/file): both are running work.
+    const bgJobs = (r.jobs || []).filter((j) => ["pid", "file"].includes((j.park || {}).kind)).length;
+    const liveRuns = (r.children || []).length + bgJobs;
     const degradedRoutes = (snap.routes || []).filter((rt) => rt.health_state !== "healthy" || !rt.enabled).length;
     const deadTasks = (snap.tasks || []).filter((t) => t.status === "dead").length;
 
@@ -760,6 +762,7 @@
               ${t.recur_every ? `<span class="badge cyan mono">↻ ${esc(t.recur_every)}</span>` : ""}
               ${t.route_pin ? `<span class="mono">${esc(t.route_pin)}</span>` : ""}
               ${t.hold_reason ? `<span class="badge amber">${esc(t.hold_reason)}</span>` : ""}
+              ${t.state === "running" && t.status === "open" && t.park ? `<span class="badge emerald" title="${esc(t.park.note || "")}">background job${t.park.pid ? ` · pid ${esc(t.park.pid)}` : ""}</span>` : ""}
             </div>
             ${(isApproval || canRetry || canCancel) ? `
               <div class="task-card-actions" onclick="event.stopPropagation()">
@@ -917,8 +920,11 @@
     const children = r.children || [];
     const jobs = r.jobs || [];
 
+    const isBg = (j) => ["pid", "file"].includes((j.park || {}).kind);
+    jobs.sort((a, b) => Number(isBg(b)) - Number(isBg(a)));
+    const bgCount = jobs.filter(isBg).length;
     document.getElementById("runningChildrenCount").textContent = String(children.length);
-    document.getElementById("parkedJobsCount").textContent = String(jobs.length);
+    document.getElementById("parkedJobsCount").textContent = bgCount ? `${bgCount} running` : String(jobs.length);
 
     const nowSec = Date.now() / 1000;
     document.getElementById("runningChildrenList").innerHTML = children.length
@@ -951,19 +957,29 @@
         </div>`;
 
     document.getElementById("parkedJobsList").innerHTML = jobs.length
-      ? jobs.map((j) => `
+      ? jobs.map((j) => {
+          const pk = j.park || {};
+          const bg = isBg(j);
+          const since = pk.at ? Math.max(0, nowSec - pk.at) : 0;
+          const what = pk.kind === "pid" ? `pid ${pk.pid}` : pk.kind === "file" ? "waiting on file" : (pk.kind || "parked");
+          return `
           <div class="run-card" data-open-task="${esc(j.task_id)}">
             <div class="run-card-head">
-              <strong>${esc(j.title)}</strong>
-              <span class="badge amber">${esc((j.park || {}).kind || "parked")}</span>
+              <div style="display:flex;align-items:center;gap:7px;min-width:0;">
+                <span class="status-dot ${bg ? "ok" : "warn"}"></span>
+                <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(j.title)}</strong>
+              </div>
+              <span class="badge ${bg ? "emerald" : "amber"}"${bg && pk.at ? ` data-live-timer="${pk.at}"` : ""}>${bg ? fmtDur(since) : esc(what)}</span>
             </div>
             <div class="run-card-meta">
               <span class="id-chip">${esc(j.task_id)}</span>
               <span>${esc(j.project)}</span>
-              ${(j.park || {}).note ? `<span>${esc(j.park.note)}</span>` : ""}
+              ${bg ? `<span class="mono">background job · ${esc(what)}</span>` : ""}
+              ${pk.note ? `<span>${esc(pk.note)}</span>` : ""}
             </div>
           </div>
-        `).join("")
+        `;
+        }).join("")
       : `<div class="meta-tag" style="padding:8px 2px;">No parked jobs.</div>`;
 
     renderTailViewer(children);

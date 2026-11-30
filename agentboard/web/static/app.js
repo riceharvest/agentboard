@@ -604,7 +604,7 @@
                   <div class="inbox-card-title">${esc(it.title)}</div>
                   ${it.detail && !isEdit ? `<div class="inbox-card-detail">${esc(it.detail)}</div>` : ""}
                   ${diffHtml}
-                  <div class="inbox-actions" onclick="event.stopPropagation()">
+                  <div class="inbox-actions">
                     <button class="btn btn-primary btn-sm" data-inbox-act="approve" data-tid="${esc(it.id)}" type="button">${ico("check")}<span>${isRepeat ? "Resume" : "Approve"}</span></button>
                     ${!isEdit && !isRepeat ? `<button class="btn btn-secondary btn-sm" data-inbox-act="approve_always" data-tid="${esc(it.id)}" type="button">Always (${esc(it.project)})</button>` : ""}
                     <button class="btn btn-danger btn-sm" data-inbox-act="deny" data-tid="${esc(it.id)}" type="button">${ico("x")}<span>Deny</span></button>
@@ -765,7 +765,7 @@
               ${t.state === "running" && t.status === "open" && t.park ? `<span class="badge emerald" title="${esc(t.park.note || "")}">background job${t.park.pid ? ` · pid ${esc(t.park.pid)}` : ""}</span>` : ""}
             </div>
             ${(isApproval || canRetry || canCancel) ? `
-              <div class="task-card-actions" onclick="event.stopPropagation()">
+              <div class="task-card-actions">
                 ${isApproval ? `<button class="btn-mini" data-task-action="approve" data-tid="${esc(t.id)}" type="button">Approve</button>` : ""}
                 ${isApproval ? `<button class="btn-mini" data-task-action="deny" data-tid="${esc(t.id)}" type="button">Deny</button>` : ""}
                 ${canRetry ? `<button class="btn-mini" data-task-action="retry" data-tid="${esc(t.id)}" type="button">Retry</button>` : ""}
@@ -944,9 +944,9 @@
               <div class="run-card-meta">
                 <span class="badge">${esc(c.harness)}</span>
                 ${c.model ? `<span class="mono">${esc(c.model)}</span>` : ""}
-                ${c.task_id ? `<button type="button" class="id-chip" data-open-task="${esc(c.task_id)}" onclick="event.stopPropagation()">${esc(c.task_id)}</button>` : ""}
+                ${c.task_id ? `<button type="button" class="id-chip" data-open-task="${esc(c.task_id)}">${esc(c.task_id)}</button>` : ""}
                 ${c.stall ? `<span class="badge rose">${esc(c.stall)}</span>` : ""}
-                <button type="button" class="btn btn-danger btn-sm" style="margin-left:auto;height:22px;padding:0 7px;font-size:11px;" data-kill-run="${c.run_id}" onclick="event.stopPropagation()">Kill</button>
+                <button type="button" class="btn btn-danger btn-sm" style="margin-left:auto;height:22px;padding:0 7px;font-size:11px;" data-kill-run="${c.run_id}">Kill</button>
               </div>
             </div>
           `;
@@ -1898,10 +1898,12 @@
     document.getElementById("runningChildrenList").addEventListener("click", (e) => {
       const killBtn = e.target.closest("[data-kill-run]");
       if (killBtn) {
+        e.stopPropagation();
         const rid = Number(killBtn.dataset.killRun);
         runCmd("sys.runner", { action: "kill", value: rid }, `Kill requested for run #${rid}`);
         return;
       }
+      if (e.target.closest("[data-open-task]")) return;
       const card = e.target.closest("[data-select-run]");
       if (card) {
         state.selectedTailRun = Number(card.dataset.selectRun);

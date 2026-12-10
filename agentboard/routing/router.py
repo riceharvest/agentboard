@@ -285,15 +285,18 @@ def refresh_route_stats(conn: sqlite3.Connection, *, window_s: float = 14 * 8640
                 by_type.setdefault(tp, []).append((r, is_acc))
             stats["by_type"] = {tp: _compute_group_stats(grp) for tp, grp in sorted(by_type.items())}
 
-            # Per-type demotion guard: demote a route on task types where it repeatedly fails.
+            # Per-type demotion guard: demote a route on task types where it repeatedly fails
+            # across multiple distinct tasks (never demote a strong route over one stuck card).
             demoted_types: dict[str, float] = {}
             for tp, grp in by_type.items():
                 if tp == "overseer":
                     continue
                 recent_tp = grp[-CIRCUIT_BREAKER_WINDOW:]
                 if len(recent_tp) >= TYPE_DEMOTE_MIN_RUNS:
-                    tp_acc = sum(1 for _, ok in recent_tp if ok) / len(recent_tp)
-                    if tp_acc < TYPE_DEMOTE_ACC_FLOOR:
+                    all_acc = sum(1 for _, ok in grp if ok) / len(grp)
+                    recent_acc = sum(1 for _, ok in recent_tp if ok) / len(recent_tp)
+                    distinct_tasks = {r["task_id"] for r, _ in recent_tp if r["task_id"]}
+                    if recent_acc < TYPE_DEMOTE_ACC_FLOOR and all_acc < 0.25 and len(distinct_tasks) >= 2:
                         last_ts = max((float(r["started_at"] or 0.0) for r, _ in recent_tp), default=now)
                         demoted_types[tp] = last_ts
             if demoted_types:

@@ -371,18 +371,28 @@ def tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         conn.execute(f"SAVEPOINT {sp}")
         try:
             yield conn
-            conn.execute(f"RELEASE SAVEPOINT {sp}")
+            if conn.in_transaction:
+                conn.execute(f"RELEASE SAVEPOINT {sp}")
         except BaseException:
-            conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
-            conn.execute(f"RELEASE SAVEPOINT {sp}")
+            if conn.in_transaction:
+                try:
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                    conn.execute(f"RELEASE SAVEPOINT {sp}")
+                except sqlite3.OperationalError:
+                    pass
             raise
         return
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
-        conn.execute("COMMIT")
+        if conn.in_transaction:
+            conn.execute("COMMIT")
     except BaseException:
-        conn.execute("ROLLBACK")
+        if conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.OperationalError:
+                pass
         raise
 
 

@@ -13,7 +13,7 @@ from agentboard.core.models import Route
 from agentboard.packs import loader
 from agentboard.prompts import composer
 
-from . import digest, journal, proactive, wake
+from . import digest, journal, notify, proactive, wake
 
 RunnerFn = Callable[[str, Route | None, str], Any]
 
@@ -579,6 +579,16 @@ def run_overseer_turn(
         if chat_text
         else None
     )
+    if posted_msg is not None and effective_bg and chat_text:
+        notify.notify_if_configured(
+            conn,
+            "overseer_reply",
+            f"AgentBoard Overseer ({resolved_project or 'board'})",
+            chat_text[:400],
+            project=resolved_project,
+            goal_id=resolved_goal_id,
+            payload={"message_id": posted_msg.id, "scope": scope, "wake_reason": wake_reason},
+        )
     j_entry = journal.append_entry(
         conn,
         project=resolved_project,

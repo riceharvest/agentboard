@@ -439,6 +439,9 @@ def _h_task_add(ctx: CommandContext, args: dict[str, Any]) -> dict[str, Any]:
             "proposal_created",
             f"AgentBoard Proposal ({t.project})",
             f"{t.id}: {t.title}",
+            project=t.project,
+            goal_id=t.goal_id,
+            task_id=t.id,
         )
     out = t.to_dict()
     if wants_approval:
@@ -715,6 +718,9 @@ def _h_task_edit(ctx: CommandContext, args: dict[str, Any]) -> dict[str, Any]:
             "edit_proposed",
             f"AgentBoard Edit Proposal ({t.project})",
             f"{t.id}: {t.title}",
+            project=t.project,
+            goal_id=t.goal_id,
+            task_id=t.id,
         )
         out = staged.to_dict()
         out["awaiting_edit_approval"] = True
@@ -1193,6 +1199,24 @@ def _h_sys_snapshot(ctx: CommandContext, args: dict[str, Any]) -> dict[str, Any]
     )
 
 
+def _h_sys_unseen(ctx: CommandContext, args: dict[str, Any]) -> dict[str, Any]:
+    from agentboard.overseer import proactive
+
+    since_val = args.get("since")
+    since_ts = float(since_val) if since_val is not None else None
+    consumer = str(args.get("consumer") or "").strip() or None
+    limit_val = args.get("limit")
+    limit = 20 if limit_val is None else int(limit_val)
+    return proactive.build_unseen_digest(
+        ctx.conn,
+        since_ts=since_ts,
+        project=_resolve_project(ctx, args),
+        consumer=consumer,
+        mark_seen=bool(args.get("mark_seen")),
+        limit=limit,
+    )
+
+
 def _h_sys_whoami(ctx: CommandContext, args: dict[str, Any]) -> dict[str, Any]:
     return {
         "actor": ctx.actor,
@@ -1616,6 +1640,16 @@ COMMANDS: tuple[CommandSpec, ...] = (
             ArgSpec("events_after", ("--events-after",), kind="int", help="Return events after this ID."),
             ArgSpec("events_limit", ("--events-limit",), kind="int", default=200, help="Max events returned."),
             ArgSpec("tail", ("--tail",), help="Tail run log: RUN_ID[:BYTES]."),
+        ),
+    ),
+    CommandSpec(
+        "sys.unseen", "sys", "unseen", "Zero-token digest of board updates since a timestamp or named consumer cursor.", _h_sys_unseen,
+        args=(
+            ArgSpec("since", ("--since",), kind="float", help="Unix timestamp lower bound (overrides stored consumer cursor)."),
+            ArgSpec("project", ("--project", "-p"), help="Filter by project."),
+            ArgSpec("consumer", ("--consumer",), help="Named consumer cursor key (e.g. 'hermes')."),
+            ArgSpec("mark_seen", ("--mark-seen",), kind="bool", default=False, help="Advance the consumer cursor to now."),
+            ArgSpec("limit", ("--limit",), kind="int", default=20, help="Max items per section."),
         ),
     ),
     CommandSpec("sys.whoami", "sys", "whoami", "Show effective actor, AB_HOME, DB path, and run context.", _h_sys_whoami),

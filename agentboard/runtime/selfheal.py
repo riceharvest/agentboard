@@ -175,6 +175,16 @@ def _reap_expired_leases(conn: sqlite3.Connection, now_ts: float) -> tuple[list[
                     task_id=task.id,
                     ts=now_ts,
                 )
+                from agentboard.overseer import notify as _notify
+                _notify.notify_if_configured(
+                    conn,
+                    "dead",
+                    f"AgentBoard Task Dead ({task.project})",
+                    f"{task.id}: {task.title} — {why}",
+                    project=task.project,
+                    goal_id=task.goal_id,
+                    task_id=task.id,
+                )
                 dead.append(task.id)
             else:
                 nb = now_ts + backoff_base * attempts
@@ -424,6 +434,8 @@ def _evaluate_pack_proactive(
                     "proposal_created",
                     f"AgentBoard Proposal ({proj.name})",
                     f"{created.id}: {created.title}",
+                    project=proj.name,
+                    task_id=created.id,
                 )
 
     if dirty:
@@ -507,6 +519,71 @@ def _sensor_recurring_priors(conn: sqlite3.Connection, now_ts: float) -> list[st
     return emitted
 
 
+def _sensor_stalled_boards(conn: sqlite3.Connection, now_ts: float) -> list[str]:
+    """Detect active non-paused goals/projects with open tasks where nothing is running or runnable (max 1 alert/day)."""
+    from agentboard.overseer import notify as _notify
+
+    day_key = datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d")
+    state = db.kv_get(conn, "_sensor_state", {}) or {}
+    if not isinstance(state, dict):
+        state = {}
+    stalled_alerted = dict(state.get("stalled_alerted") or {})
+    emitted: list[str] = []
+
+    projects = {p.name: p for p in db.list_projects(conn, include_paused=False)}
+    for g in db.list_goals(conn, status="active", limit=100):
+        if g.project not in projects:
+            continue
+        rows = conn.execute(
+            "SELECT status, runnable, hold_reason, not_before FROM tasks WHERE goal_id=?",
+            (g.id,),
+        ).fetchall()
+        if not rows:
+            continue
+        claimed = sum(1 for r in rows if r["status"] == "claimed")
+        open_rows = [r for r in rows if r["status"] == "open"]
+        if claimed > 0 or not open_rows:
+            continue
+        runnable_now = sum(
+            1
+            for r in open_rows
+            if int(r["runnable"] or 0) == 1
+            and not r["hold_reason"]
+            and (r["not_before"] is None or float(r["not_before"]) <= now_ts)
+        )
+        if runnable_now > 0:
+            continue
+        # Only alert if there is at least one non-approval stall (deadlock/manual/budget/cycle) or long wait.
+        key = f"goal:{g.id}"
+        if stalled_alerted.get(key) == day_key:
+            continue
+        stalled_alerted[key] = day_key
+        emitted.append(g.id)
+        reasons = sorted({str(r["hold_reason"] or "blocked") for r in open_rows})
+        db.emit_event(
+            conn,
+            "selfheal",
+            "board_stalled",
+            {"goal_id": g.id, "open_tasks": len(open_rows), "holds": reasons},
+            project=g.project,
+            goal_id=g.id,
+            ts=now_ts,
+        )
+        _notify.notify_if_configured(
+            conn,
+            "board_stalled",
+            f"AgentBoard Goal Stalled ({g.project})",
+            f"{g.id}: {g.title} — {len(open_rows)} open task(s), none runnable ({', '.join(reasons[:3])})",
+            project=g.project,
+            goal_id=g.id,
+        )
+
+    if emitted:
+        state["stalled_alerted"] = {k: v for k, v in stalled_alerted.items() if v == day_key}
+        db.kv_set(conn, "_sensor_state", state)
+    return emitted
+
+
 def selfheal_tick(
     conn: sqlite3.Connection,
     log: Callable[[str], None] | None = None,
@@ -530,6 +607,7 @@ def selfheal_tick(
     proactive_created: list[str] = []
     recovered_routes: list[str] = []
     recurring_priors: list[str] = []
+    stalled_boards: list[str] = []
 
     if force or (now_ts - last_periodic >= PERIODIC_INTERVAL_S):
         periodic_ran = True
@@ -563,6 +641,10 @@ def selfheal_tick(
             recurring_priors = _sensor_recurring_priors(conn, now_ts)
         except Exception:
             pass
+        try:
+            stalled_boards = _sensor_stalled_boards(conn, now_ts)
+        except Exception:
+            pass
         state["periodic_at"] = now_ts
         db.kv_set(conn, "_selfheal", state)
 
@@ -580,4 +662,5 @@ def selfheal_tick(
         "proactive_created": proactive_created,
         "recovered_routes": recovered_routes,
         "recurring_priors": recurring_priors,
+        "stalled_boards": stalled_boards,
     }

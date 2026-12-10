@@ -701,8 +701,23 @@ class Runner:
         if wake_mod is not None and hasattr(wake_mod, "evaluate_wake"):
             try:
                 wake_res = wake_mod.evaluate_wake(c, commit=True)
-                if isinstance(wake_res, dict) and wake_res.get("wake") and not self._overseer_live():
-                    self._spawn_overseer_background(wake_res)
+                if isinstance(wake_res, dict):
+                    for reason in (wake_res.get("reasons") or ()):
+                        r_str = str(reason or "")
+                        if r_str.startswith("budget_cap"):
+                            from agentboard.overseer import notify as _notify
+                            _notify.notify_if_configured(
+                                c,
+                                "budget_cap",
+                                f"AgentBoard Budget Cap ({wake_res.get('project') or 'daily'})",
+                                f"Budget limit reached ({r_str}).",
+                                level="critical",
+                                project=wake_res.get("project"),
+                                goal_id=wake_res.get("goal_id"),
+                            )
+                            break
+                    if wake_res.get("wake") and not self._overseer_live():
+                        self._spawn_overseer_background(wake_res)
             except Exception as exc:
                 self.log(f"overseer wake error: {exc!r}")
 
@@ -1269,6 +1284,9 @@ class Runner:
                     "watch_check_failed",
                     f"AgentBoard Watch Failed ({task.project})",
                     f"{task.id}: {task.title} (rc={rc}, streak={streak})",
+                    project=task.project,
+                    goal_id=task.goal_id,
+                    task_id=task.id,
                 )
             return False
 
@@ -1948,6 +1966,16 @@ class Runner:
                 task_id=task.id,
                 ts=now_ts,
             )
+            from agentboard.overseer import notify as _notify
+            _notify.notify_if_configured(
+                conn,
+                "dead",
+                f"AgentBoard Task Dead ({task.project})",
+                f"{task.id}: {task.title} — {why[:240]}",
+                project=task.project,
+                goal_id=task.goal_id,
+                task_id=task.id,
+            )
             return "dead"
 
         backoff_base = db.parse_dur(config.get_cfg(conn, "backoff") or "2m") or 0.0
@@ -2032,6 +2060,9 @@ class Runner:
                     "recur_repeat_paused",
                     f"AgentBoard Recurring Task Paused ({task.project})",
                     f"{task.id}: {task.title} produced identical output {streak} times in a row.",
+                    project=task.project,
+                    goal_id=task.goal_id,
+                    task_id=task.id,
                 )
                 return False
 
@@ -2085,6 +2116,46 @@ class Runner:
             ts=now_ts,
         )
         return True
+
+    def _maybe_notify_goal_complete(self, conn: sqlite3.Connection, task: Task | None) -> None:
+        """Emit `goal_complete` and notify once when the final task of an active goal finishes."""
+        if task is None or not task.goal_id:
+            return
+        goal = db.get_goal(conn, task.goal_id)
+        if goal is None or goal.status != "active":
+            return
+        rows = conn.execute(
+            "SELECT status, COUNT(*) AS n FROM tasks WHERE goal_id=? GROUP BY status",
+            (goal.id,),
+        ).fetchall()
+        counts = {r["status"]: int(r["n"] or 0) for r in rows}
+        done_n = counts.get("done", 0)
+        if done_n == 0 or counts.get("open", 0) > 0 or counts.get("claimed", 0) > 0 or counts.get("dead", 0) > 0:
+            return
+        notified = db.kv_get(conn, "_notified_goals", {}) or {}
+        if not isinstance(notified, dict):
+            notified = {}
+        if notified.get(goal.id) == done_n:
+            return
+        notified[goal.id] = done_n
+        db.kv_set(conn, "_notified_goals", notified)
+        db.emit_event(
+            conn,
+            "runner",
+            "goal_complete",
+            {"goal_id": goal.id, "title": goal.title, "done": done_n},
+            project=goal.project,
+            goal_id=goal.id,
+        )
+        from agentboard.overseer import notify as _notify
+        _notify.notify_if_configured(
+            conn,
+            "goal_complete",
+            f"AgentBoard Goal Ready ({goal.project})",
+            f"{goal.id}: {goal.title} ({done_n} task(s) done)",
+            project=goal.project,
+            goal_id=goal.id,
+        )
 
     def _release_loop_backoff(self, conn: sqlite3.Connection, task: Task, run_id: int) -> bool:
         n = dur_or_off(_opt_cfg(conn, "release_loop_runs", 3))
@@ -2229,6 +2300,7 @@ class Runner:
                 task = db.update_task(c, task.id, status="done", result=result, owner=None, lease_until=None)
                 db.emit_event(c, "runner", "done", {"run": ch.run_id, "auto": True, "cmd": True}, project=task.project, goal_id=task.goal_id, task_id=task.id)
                 self._recur_task(c, task)
+                self._maybe_notify_goal_complete(c, task)
             elif rc == CMD_RELEASE_RC:
                 outcome = "released"
                 assert task is not None
@@ -2484,6 +2556,16 @@ class Runner:
                             goal_id=task.goal_id,
                             task_id=task.id,
                         )
+                        from agentboard.overseer import notify as _notify
+                        _notify.notify_if_configured(
+                            c,
+                            "dead",
+                            f"AgentBoard Verify Failed ({task.project})",
+                            f"{task.id}: {task.title} — verify failed {rounds}x",
+                            project=task.project,
+                            goal_id=task.goal_id,
+                            task_id=task.id,
+                        )
                     else:
                         db.update_task(
                             c,
@@ -2567,6 +2649,7 @@ class Runner:
                             task_id=task.id,
                         )
                         self._recur_task(c, task)
+                        self._maybe_notify_goal_complete(c, task)
                         outcome = "done_auto"
                         accepted = True
                     else:
@@ -2592,6 +2675,7 @@ class Runner:
                         outcome = "agent_done"
                         accepted = True
                         self._recur_task(c, task)
+                        self._maybe_notify_goal_complete(c, task)
                     elif task.status == "open":
                         outcome = "release_loop" if self._release_loop_backoff(c, task, ch.run_id) else "agent_open"
                     else:

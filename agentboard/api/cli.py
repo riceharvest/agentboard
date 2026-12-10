@@ -13,7 +13,7 @@ from .commands import COMMANDS, ArgSpec, CommandSpec, dispatch_command
 _GROUP_HELP = {
     "task": "Task DAG operations (add, plan, ls, show, claim, note, done, fail, park, defer, release, edit, approve, deny, retry, cancel, merge, waves)",
     "route": "Adaptive route & quota controls (ls, check, add, rm, enable, disable, caps, limits, usage, outcomes, endpoints)",
-    "sys": "System diagnostics & configuration (runner, config, priors, selfheal, worktrees, packs, snapshot, whoami, version)",
+    "sys": "System diagnostics & configuration (runner, config, priors, selfheal, worktrees, packs, snapshot, unseen, whoami, version)",
 }
 
 

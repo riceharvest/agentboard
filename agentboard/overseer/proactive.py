@@ -594,3 +594,124 @@ def build_inbox(conn: sqlite3.Connection, *, project: str | None = None) -> list
     order = {"approval": 0, "edit_approval": 1, "repeat_paused": 2, "goal_ready": 3, "dead_task": 4}
     items.sort(key=lambda it: (order.get(str(it.get("kind")), 9), -float(it.get("ts") or 0.0)))
     return items
+
+
+UNSEEN_CURSORS_KV_KEY = "_unseen_cursors"
+
+
+def build_unseen_digest(
+    conn: sqlite3.Connection,
+    *,
+    since_ts: float | None = None,
+    project: str | None = None,
+    consumer: str | None = None,
+    mark_seen: bool = False,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Return a compact, zero-token digest of board updates since `since_ts` (or a named consumer cursor)."""
+    now_ts = db.now()
+    cursors = db.kv_get(conn, UNSEEN_CURSORS_KV_KEY, {}) or {}
+    if not isinstance(cursors, dict):
+        cursors = {}
+
+    effective_since = float(since_ts) if since_ts is not None else float(cursors.get(consumer or "") or 0.0)
+    proj_filter = (project or "").strip() or None
+    lim = max(1, min(int(limit or 20), 50))
+
+    # 1. Recently completed tasks
+    if proj_filter:
+        done_rows = conn.execute(
+            "SELECT id, project, goal_id, title, result, updated_at FROM tasks "
+            "WHERE status='done' AND project=? AND updated_at > ? ORDER BY updated_at DESC LIMIT ?",
+            (proj_filter, effective_since, lim),
+        ).fetchall()
+    else:
+        done_rows = conn.execute(
+            "SELECT id, project, goal_id, title, result, updated_at FROM tasks "
+            "WHERE status='done' AND updated_at > ? ORDER BY updated_at DESC LIMIT ?",
+            (effective_since, lim),
+        ).fetchall()
+    completed_tasks = [
+        {
+            "id": r["id"],
+            "project": r["project"],
+            "goal_id": r["goal_id"],
+            "title": r["title"],
+            "result": str(r["result"] or "").strip()[:200],
+            "ts": float(r["updated_at"] or 0.0),
+        }
+        for r in done_rows
+    ]
+
+    # 2. Recently dead tasks (non-negative)
+    if proj_filter:
+        dead_rows = conn.execute(
+            "SELECT id, project, goal_id, title, result, updated_at FROM tasks "
+            "WHERE status='dead' AND COALESCE(outcome_tag, '') != 'negative' AND project=? AND updated_at > ? "
+            "ORDER BY updated_at DESC LIMIT ?",
+            (proj_filter, effective_since, lim),
+        ).fetchall()
+    else:
+        dead_rows = conn.execute(
+            "SELECT id, project, goal_id, title, result, updated_at FROM tasks "
+            "WHERE status='dead' AND COALESCE(outcome_tag, '') != 'negative' AND updated_at > ? "
+            "ORDER BY updated_at DESC LIMIT ?",
+            (effective_since, lim),
+        ).fetchall()
+    dead_tasks = [
+        {
+            "id": r["id"],
+            "project": r["project"],
+            "goal_id": r["goal_id"],
+            "title": r["title"],
+            "result": str(r["result"] or "").strip()[:200],
+            "ts": float(r["updated_at"] or 0.0),
+        }
+        for r in dead_rows
+    ]
+
+    # 3. Recent Overseer messages
+    if proj_filter:
+        msg_rows = conn.execute(
+            "SELECT id, scope, body, ts FROM messages "
+            "WHERE role='overseer' AND ts > ? AND (scope=? OR scope='overseer' OR scope LIKE 'goal:%') "
+            "ORDER BY id DESC LIMIT ?",
+            (effective_since, f"project:{proj_filter}", lim),
+        ).fetchall()
+    else:
+        msg_rows = conn.execute(
+            "SELECT id, scope, body, ts FROM messages "
+            "WHERE role='overseer' AND ts > ? ORDER BY id DESC LIMIT ?",
+            (effective_since, lim),
+        ).fetchall()
+    overseer_messages = [
+        {
+            "id": int(r["id"]),
+            "scope": r["scope"],
+            "body": str(r["body"] or "").strip()[:300],
+            "ts": float(r["ts"] or 0.0),
+        }
+        for r in reversed(msg_rows)
+    ]
+
+    # 4. Actionable inbox items (always current; flag which are newer than effective_since)
+    inbox_all = build_inbox(conn, project=proj_filter)
+    new_inbox = [it for it in inbox_all if float(it.get("ts") or 0.0) > effective_since]
+
+    has_updates = bool(completed_tasks or dead_tasks or overseer_messages or new_inbox)
+
+    if mark_seen and consumer:
+        cursors[str(consumer)] = now_ts
+        db.kv_set(conn, UNSEEN_CURSORS_KV_KEY, cursors)
+
+    return {
+        "since_ts": effective_since,
+        "now_ts": now_ts,
+        "project": proj_filter,
+        "has_updates": has_updates,
+        "completed_tasks": completed_tasks,
+        "dead_tasks": dead_tasks,
+        "overseer_messages": overseer_messages,
+        "new_inbox": new_inbox,
+        "inbox_total": len(inbox_all),
+    }

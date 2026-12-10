@@ -717,7 +717,17 @@ class Runner:
                             )
                             break
                     if wake_res.get("wake") and not self._overseer_live():
-                        self._spawn_overseer_background(wake_res)
+                        allow_wake = True
+                        if wake_res.get("level") == "routine":
+                            try:
+                                from agentboard.overseer import triage as _triage
+                                allow_wake, _why = _triage.should_wake_routine(c, wake_res)
+                                if not allow_wake:
+                                    self.log(f"routine wake suppressed by triage: {_why}")
+                            except Exception as _texc:
+                                self.log(f"wake triage error (failing open): {_texc!r}")
+                        if allow_wake:
+                            self._spawn_overseer_background(wake_res)
             except Exception as exc:
                 self.log(f"overseer wake error: {exc!r}")
 
@@ -1180,6 +1190,18 @@ class Runner:
             exclude_families = tuple(x.strip() for x in raw_excl.split(",") if x.strip())
         elif task.type == "review" and task.labels.get("author_family"):
             exclude_families = (str(task.labels["author_family"]),)
+        elif task.type == "review" and router is not None and hasattr(router, "route_family"):
+            target_id = str(task.labels.get("reviews") or (task.deps[0] if task.deps else "") or "").strip()
+            if target_id:
+                row = self.conn.execute(
+                    "SELECT route_key FROM runs WHERE task_id=? AND route_key IS NOT NULL "
+                    "AND outcome IN ('agent_done', 'done', 'done_auto') ORDER BY id DESC LIMIT 1",
+                    (target_id,),
+                ).fetchone()
+                if row and row["route_key"]:
+                    fam = router.route_family(str(row["route_key"]))
+                    if fam and fam != "unknown":
+                        exclude_families = (fam,)
 
         if router is not None and hasattr(router, "select_route"):
             return router.select_route(self.conn, task, project, exclude_families=exclude_families)

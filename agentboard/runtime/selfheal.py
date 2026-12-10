@@ -584,6 +584,85 @@ def _sensor_stalled_boards(conn: sqlite3.Connection, now_ts: float) -> list[str]
     return emitted
 
 
+def _sensor_quiet_claims(conn: sqlite3.Connection, now_ts: float) -> list[str]:
+    """Warn once when a claimed task has had no events/notes past half of `stall_idle_after`."""
+    idle_s = db.parse_dur(config.get_cfg(conn, "stall_idle_after") or "45m") or 2700.0
+    warn_after = max(600.0, idle_s * 0.5)
+    state = db.kv_get(conn, "_sensor_state", {}) or {}
+    if not isinstance(state, dict):
+        state = {}
+    warned = dict(state.get("quiet_claims_warned") or {})
+    emitted: list[str] = []
+
+    rows = conn.execute(
+        "SELECT id, project, goal_id, title, updated_at FROM tasks WHERE status='claimed'"
+    ).fetchall()
+    active_ids = {r["id"] for r in rows}
+    for r in rows:
+        tid = r["id"]
+        ev_row = conn.execute(
+            "SELECT COALESCE(MAX(ts), 0.0) AS last_ts FROM events WHERE task_id=?",
+            (tid,),
+        ).fetchone()
+        last_activity = max(float(r["updated_at"] or 0.0), float(ev_row["last_ts"] or 0.0) if ev_row else 0.0)
+        quiet_s = now_ts - last_activity
+        if quiet_s < warn_after:
+            continue
+        if float(warned.get(tid) or 0.0) >= last_activity:
+            continue
+        warned[tid] = now_ts
+        emitted.append(tid)
+        db.emit_event(
+            conn,
+            "selfheal",
+            "task_quiet_warning",
+            {"title": r["title"], "quiet_s": int(quiet_s)},
+            project=r["project"],
+            goal_id=r["goal_id"],
+            task_id=tid,
+            ts=now_ts,
+        )
+
+    pruned = {k: v for k, v in warned.items() if k in active_ids}
+    if emitted or len(pruned) != len(warned):
+        state["quiet_claims_warned"] = pruned
+        db.kv_set(conn, "_sensor_state", state)
+    return emitted
+
+
+def _fast_recover_routes_and_unblock(conn: sqlite3.Connection, now_ts: float) -> list[str]:
+    """Recover routes whose cooldown expired on fast ticks and clear retry_backoff holds."""
+    try:
+        from agentboard.routing import router as _router
+        recovered = _router.recover_expired_routes(conn, now_ts=now_ts)
+    except Exception:
+        return []
+    if not recovered:
+        return []
+    rows = conn.execute(
+        "SELECT id, labels FROM tasks WHERE status='open' AND hold_reason='retry_backoff'"
+    ).fetchall()
+    for row in rows:
+        try:
+            import json
+            labels = json.loads(row["labels"] or "{}")
+            if not isinstance(labels, dict):
+                labels = {}
+        except ValueError:
+            labels = {}
+        labels.pop("hold", None)
+        db.update_task(conn, row["id"], runnable=True, hold_reason=None, not_before=None, labels=labels)
+        db.emit_event(
+            conn,
+            "selfheal",
+            "hold_cleared",
+            {"was": "retry_backoff", "after": "route_recovered", "routes": recovered},
+            task_id=row["id"],
+            ts=now_ts,
+        )
+    return recovered
+
+
 def selfheal_tick(
     conn: sqlite3.Connection,
     log: Callable[[str], None] | None = None,
@@ -592,11 +671,13 @@ def selfheal_tick(
 ) -> dict[str, Any]:
     """Run zero-token self-management: holds, expired leases, dep cycles, orphan locks, home trash, periodic maintenance."""
     now_ts = db.now()
+    fast_recovered_routes = _fast_recover_routes_and_unblock(conn, now_ts)
     healed_holds = _heal_timed_holds(conn, now_ts)
     reaped_leases, dead_tasks = _reap_expired_leases(conn, now_ts)
     cycles = _detect_and_mark_cycles(conn, now_ts)
     orphan_locks = resources.reap_orphan_locks(conn, log=log)
     trash_swept = home_trash_sweep(conn)
+    quiet_claims = _sensor_quiet_claims(conn, now_ts)
 
     state = db.kv_get(conn, "_selfheal", {}) or {}
     last_periodic = float(state.get("periodic_at") or 0.0)
@@ -660,7 +741,8 @@ def selfheal_tick(
         "route_stats_refreshed": route_stats_refreshed,
         "priors_refreshed": priors_refreshed,
         "proactive_created": proactive_created,
-        "recovered_routes": recovered_routes,
+        "recovered_routes": sorted(set(recovered_routes) | set(fast_recovered_routes)),
         "recurring_priors": recurring_priors,
         "stalled_boards": stalled_boards,
+        "quiet_claims": quiet_claims,
     }

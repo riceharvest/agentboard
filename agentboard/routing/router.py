@@ -25,6 +25,9 @@ CIRCUIT_BREAKER_MIN_RUNS = 5
 CIRCUIT_BREAKER_THRESHOLD = 0.40
 CIRCUIT_BREAKER_COOLDOWN_S = 1800.0
 MIN_STATS_RUNS = 5
+TYPE_DEMOTE_MIN_RUNS = 4
+TYPE_DEMOTE_ACC_FLOOR = 0.20
+TYPE_DEMOTE_REPROBE_S = 86400.0
 
 _FAMILY_ALIASES = {
     "anthropic": "claude",
@@ -131,11 +134,18 @@ def _budget_block(conn: sqlite3.Connection, project: Project | None, now_ts: flo
 
 
 def _route_stats_for(route: Route, task_type: str) -> tuple[int, float | None, float | None, float | None]:
-    """Return `(runs, accepted_rate, cost_per_accepted, avg_cost_usd)` preferring per-type when n>=5."""
+    """Return `(runs, accepted_rate, cost_per_accepted, avg_cost_usd)` preferring per-type when n>=4."""
     st = route.stats_json or {}
     by_type = st.get("by_type") or {}
     t_st = by_type.get(task_type) if isinstance(by_type, dict) else None
-    if isinstance(t_st, dict) and int(t_st.get("runs") or 0) >= MIN_STATS_RUNS:
+    if isinstance(t_st, dict) and int(t_st.get("runs") or 0) >= TYPE_DEMOTE_MIN_RUNS:
+        return (
+            int(t_st["runs"]),
+            t_st.get("accepted_rate"),
+            t_st.get("cost_per_accepted"),
+            t_st.get("avg_cost_usd"),
+        )
+    if task_type == "overseer" and isinstance(t_st, dict) and int(t_st.get("runs") or 0) > 0:
         return (
             int(t_st["runs"]),
             t_st.get("accepted_rate"),
@@ -148,6 +158,65 @@ def _route_stats_for(route: Route, task_type: str) -> tuple[int, float | None, f
         st.get("cost_per_accepted"),
         st.get("avg_cost_usd"),
     )
+
+
+def _is_type_demoted(route: Route, task_type: str, now_ts: float) -> bool:
+    """True when `route` has a proven failure record on `task_type` inside the reprobe window."""
+    st = route.stats_json or {}
+    demoted = st.get("demoted_types")
+    if not isinstance(demoted, dict) or task_type not in demoted:
+        return False
+    try:
+        demoted_at = float(demoted[task_type])
+    except (TypeError, ValueError):
+        return True
+    return (now_ts - demoted_at) < TYPE_DEMOTE_REPROBE_S
+
+
+def _bucket_headroom_penalty(conn: sqlite3.Connection, bucket: str | None, now_ts: float) -> float:
+    """Soft penalty [0.0..1.0] when a bucket's subscription quota utilization is high (>65%)."""
+    if not bucket:
+        return 0.0
+    try:
+        caps = get_cfg(conn, "caps") or {}
+        cap = caps.get(bucket) if isinstance(caps, dict) else None
+        windows = quota.provider_windows(conn, bucket, cap, now=now_ts)
+        if not windows:
+            return 0.0
+        max_util = max((float(w.get("util") or 0.0) for w in windows if isinstance(w, dict)), default=0.0)
+        if max_util <= 0.65:
+            return 0.0
+        return min(1.0, round((max_util - 0.65) / 0.35, 4))
+    except Exception:
+        return 0.0
+
+
+def recover_expired_routes(conn: sqlite3.Connection, *, now_ts: float | None = None) -> list[str]:
+    """Immediately recover any degraded/cooldown routes whose cooldown expired (zero-token fast tick)."""
+    now = db_now() if now_ts is None else float(now_ts)
+    recovered: list[str] = []
+    routes = list_routes(conn, enabled_only=True)
+    for r in routes:
+        if r.health_state in ("degraded", "cooldown") and r.cooldown_until is not None and float(r.cooldown_until) <= now:
+            stats = dict(r.stats_json or {})
+            stats["recovered_at"] = now
+            update_route_health(
+                conn,
+                r.route_key,
+                health_state="healthy",
+                cooldown_until=None,
+                cooldown_reason=None,
+                stats_json=stats,
+            )
+            emit_event(
+                conn,
+                "router",
+                "route_recovered",
+                {"route_key": r.route_key, "was": r.health_state},
+                ts=now,
+            )
+            recovered.append(r.route_key)
+    return recovered
 
 
 def _active_probes_count(conn: sqlite3.Connection, route_key: str) -> int:
@@ -205,13 +274,30 @@ def refresh_route_stats(conn: sqlite3.Connection, *, window_s: float = 14 * 8640
             last_breaker_ts = float(prev_stats.get("last_breaker_ts") or 0.0)
 
             entries = by_route.get(rk, [])
-            stats = _compute_group_stats(entries)
+            worker_entries = [(r, is_acc) for r, is_acc in entries if r["task_id"] is not None]
+            # Keep aggregate route stats focused on worker task runs so Overseer turns never
+            # masquerade as worker coding reliability.
+            stats = _compute_group_stats(worker_entries if worker_entries else entries)
 
             by_type: dict[str, list[tuple[Any, bool]]] = {}
             for r, is_acc in entries:
-                tp = r["ttype"] or "code"
+                tp = "overseer" if r["task_id"] is None else (r["ttype"] or "code")
                 by_type.setdefault(tp, []).append((r, is_acc))
             stats["by_type"] = {tp: _compute_group_stats(grp) for tp, grp in sorted(by_type.items())}
+
+            # Per-type demotion guard: demote a route on task types where it repeatedly fails.
+            demoted_types: dict[str, float] = {}
+            for tp, grp in by_type.items():
+                if tp == "overseer":
+                    continue
+                recent_tp = grp[-CIRCUIT_BREAKER_WINDOW:]
+                if len(recent_tp) >= TYPE_DEMOTE_MIN_RUNS:
+                    tp_acc = sum(1 for _, ok in recent_tp if ok) / len(recent_tp)
+                    if tp_acc < TYPE_DEMOTE_ACC_FLOOR:
+                        last_ts = max((float(r["started_at"] or 0.0) for r, _ in recent_tp), default=now)
+                        demoted_types[tp] = last_ts
+            if demoted_types:
+                stats["demoted_types"] = demoted_types
 
             recent_all = entries[-CIRCUIT_BREAKER_WINDOW:]
             infra_fails_all = sum(1 for r, _ in recent_all if r["outcome"] in INFRA_STALL_OUTCOMES)
@@ -270,18 +356,33 @@ def refresh_route_stats(conn: sqlite3.Connection, *, window_s: float = 14 * 8640
     return out
 
 
-def _route_sort_key(route: Route, task_type: str, all_have_usd: bool) -> tuple[Any, ...]:
+def _route_sort_key(
+    route: Route,
+    task_type: str,
+    all_have_usd: bool,
+    headroom_penalties: dict[str, float] | None = None,
+) -> tuple[Any, ...]:
     _, acc_rate, cpa, _ = _route_stats_for(route, task_type)
+    st = route.stats_json or {}
+    infra_rate = float(st.get("infra_fail_rate") or 0.0)
+    hp = (headroom_penalties or {}).get(route.bucket or "", 0.0)
+    # Soft bucket-headroom band: routes under 80% quota utilization stay in band 0,
+    # routes nearing exhaustion shift to band 1 so load spreads cleanly before hitting 429s.
+    quota_band = 1 if hp >= 0.45 else 0
     if all_have_usd and cpa is not None:
-        return (round(float(cpa), 6), int(route.cost_rank), -(acc_rate or 0.0), route.route_key)
+        return (quota_band, round(float(cpa), 6), int(route.cost_rank), round(infra_rate, 3), -(acc_rate or 0.0), route.route_key)
     eff_cpa = 0.0 if (route.bucket == "local" or route.cost_rank <= 10) else (float(cpa) if cpa is not None else 9999.0)
-    return (int(route.cost_rank), round(eff_cpa, 6), -(acc_rate or 0.0), route.route_key)
+    return (quota_band, int(route.cost_rank), round(eff_cpa, 6), round(infra_rate, 3), -(acc_rate or 0.0), route.route_key)
 
 
-def _pick_cheapest(candidates: list[Route], task_type: str) -> Route:
+def _pick_cheapest(
+    candidates: list[Route],
+    task_type: str,
+    headroom_penalties: dict[str, float] | None = None,
+) -> Route:
     cpas = [_route_stats_for(r, task_type)[2] for r in candidates]
     all_have_usd = bool(candidates) and all(c is not None for c in cpas)
-    return min(candidates, key=lambda r: _route_sort_key(r, task_type, all_have_usd))
+    return min(candidates, key=lambda r: _route_sort_key(r, task_type, all_have_usd, headroom_penalties))
 
 
 def _filter_candidates(
@@ -348,11 +449,36 @@ def _select_from_pool(
     task_type: str,
     complexity: str,
     limits_only: bool,
+    now_ts: float | None = None,
 ) -> tuple[Route | None, str | None]:
     if not eligible:
         return None, "no eligible routes"
+    ref_now = db_now() if now_ts is None else float(now_ts)
+    headroom = {
+        r.bucket: _bucket_headroom_penalty(conn, r.bucket, ref_now)
+        for r in eligible
+        if r.bucket
+    }
     if limits_only:
-        return _pick_cheapest(eligible, task_type), None
+        return _pick_cheapest(eligible, task_type, headroom), None
+
+    # Exclude routes proven failing on this exact task_type unless nothing else exists.
+    non_demoted = [r for r in eligible if not _is_type_demoted(r, task_type, ref_now)]
+    active_pool = non_demoted or eligible
+
+    # Autonomous complexity-to-tier matching (soft preference, never deadlocks if tier absent).
+    if complexity == "trivial" and cost_mode != "quality":
+        light = [r for r in active_pool if r.tier_hint in ("eco", "standard")]
+        if light:
+            active_pool = light
+    elif complexity == "critical":
+        top = [r for r in active_pool if r.tier_hint in ("strong", "frontier")]
+        if top:
+            active_pool = top
+    elif complexity == "hard" or task_type in ("review", "plan", "release"):
+        capable = [r for r in active_pool if r.tier_hint in ("standard", "strong", "frontier")]
+        if capable:
+            active_pool = capable
 
     floor = quality_floor(cost_mode, task_type, complexity)
     proven_ok: list[Route] = []
@@ -360,8 +486,15 @@ def _select_from_pool(
     unrated_free: list[Route] = []
     probe_blocked = 0
 
-    for r in eligible:
+    for r in active_pool:
         n, acc_rate, _, _ = _route_stats_for(r, task_type)
+        # Recently recovered routes get single-probe isolation so a bad recovery can't saturate all slots.
+        st = r.stats_json or {}
+        rec_at = float(st.get("recovered_at") or 0.0)
+        in_recovery_probe = rec_at > 0.0 and (ref_now - rec_at) < 900.0
+        if in_recovery_probe and _active_probes_count(conn, r.route_key) >= 1:
+            probe_blocked += 1
+            continue
         if n >= MIN_STATS_RUNS:
             if acc_rate is not None and acc_rate >= floor:
                 proven_ok.append(r)
@@ -375,18 +508,22 @@ def _select_from_pool(
 
     if cost_mode == "quality" or complexity == "critical":
         if proven_ok:
-            return _pick_cheapest(proven_ok, task_type), None
+            return _pick_cheapest(proven_ok, task_type, headroom), None
         if unrated_free:
-            return _pick_cheapest(unrated_free, task_type), None
+            return _pick_cheapest(unrated_free, task_type, headroom), None
     else:
         pool = proven_ok + unrated_free
         if pool:
-            return _pick_cheapest(pool, task_type), None
+            return _pick_cheapest(pool, task_type, headroom), None
 
     if proven_below:
         best = max(
             proven_below,
-            key=lambda r: (_route_stats_for(r, task_type)[1] or 0.0, -int(r.cost_rank), r.route_key),
+            key=lambda r: (
+                (_route_stats_for(r, task_type)[1] or 0.0) - 0.15 * headroom.get(r.bucket or "", 0.0),
+                -int(r.cost_rank),
+                r.route_key,
+            ),
         )
         return best, None
 
@@ -435,6 +572,17 @@ def select_route(
             return pinned, None
         reason = skip_reasons.get(pinned.route_key, "unavailable")
         return None, f"pinned route {task.route_pin} blocked: {reason}"
+
+    if not eligible and exclude_families:
+        # Cross-family preference should never deadlock autonomous reviews when only one family is healthy.
+        eligible, skip_reasons = _filter_candidates(
+            conn,
+            all_routes,
+            project,
+            (),
+            now_ts,
+            limits_only=limits_only,
+        )
 
     if not eligible:
         summary = "; ".join(f"{k}: {v}" for k, v in list(skip_reasons.items())[:4])
@@ -510,36 +658,53 @@ def select_overseer_route(conn: sqlite3.Connection, *, level: str = "routine") -
 
     if pin:
         pinned = get_route(conn, pin)
-        if pinned is None:
-            return None, f"pinned overseer route not found: {pin}"
-        if any(r.route_key == pinned.route_key for r in eligible):
+        if pinned is not None and any(r.route_key == pinned.route_key for r in eligible):
             return pinned, None
-        return None, f"pinned overseer route {pin} blocked: {skip_reasons.get(pinned.route_key, 'unavailable')}"
+        # Autonomous failover: if pinned Overseer route is in cooldown/cap, fall back to a healthy
+        # route instead of going blind, rather than failing when another route is ready.
+        if not eligible:
+            if pinned is None:
+                return None, f"pinned overseer route not found: {pin}"
+            return None, f"pinned overseer route {pin} blocked: {skip_reasons.get(pinned.route_key, 'unavailable')}"
+        emit_event(
+            conn,
+            "router",
+            "overseer_pin_fallback",
+            {"pin": pin, "reason": skip_reasons.get(pin, "not_found"), "level": level},
+            ts=now_ts,
+        )
 
     if not eligible:
         summary = "; ".join(f"{k}: {v}" for k, v in list(skip_reasons.items())[:4])
         return None, f"no healthy overseer routes ({summary})" if summary else "no healthy overseer routes"
 
+    headroom = {
+        r.bucket: _bucket_headroom_penalty(conn, r.bucket, now_ts)
+        for r in eligible
+        if r.bucket
+    }
+
     if level == "strong":
         strong_pool = [r for r in eligible if r.tier_hint in ("strong", "frontier")]
         pool = strong_pool or eligible
-        # Prefer reliable strong/frontier routes, favoring strong before frontier when both reliable unless frontier has higher acc.
         def strong_key(r: Route) -> tuple[Any, ...]:
-            n, acc_rate, _, _ = _route_stats_for(r, "plan")
+            n, acc_rate, _, _ = _route_stats_for(r, "overseer")
             reliable = 0 if (n < MIN_STATS_RUNS or (acc_rate or 0.0) >= 0.85) else 1
-            return (reliable, -_tier_index(r.tier_hint), -(acc_rate or 0.0), int(r.cost_rank), r.route_key)
+            quota_band = 1 if headroom.get(r.bucket or "", 0.0) >= 0.55 else 0
+            return (reliable, quota_band, -_tier_index(r.tier_hint), -(acc_rate or 0.0), int(r.cost_rank), r.route_key)
 
         return min(pool, key=strong_key), None
 
-    # Routine wake: cheapest reliable standard route (falling back to eco or any healthy route).
-    std_pool = [r for r in eligible if r.tier_hint == "standard"]
-    eco_pool = [r for r in eligible if r.tier_hint == "eco"]
-    pool = std_pool or eco_pool or eligible
+    # Routine wake: cheapest reliable eco/standard route (avoid spending frontier tokens on routine checks).
+    eco_std_pool = [r for r in eligible if r.tier_hint in ("eco", "standard")]
+    pool = eco_std_pool or eligible
 
     def routine_key(r: Route) -> tuple[Any, ...]:
-        n, acc_rate, _, _ = _route_stats_for(r, "plan")
+        n, acc_rate, cpa, _ = _route_stats_for(r, "overseer")
         reliable = 0 if (n < MIN_STATS_RUNS or (acc_rate or 0.0) >= 0.80) else 1
-        return (reliable, int(r.cost_rank), -(acc_rate or 0.0), r.route_key)
+        quota_band = 1 if headroom.get(r.bucket or "", 0.0) >= 0.45 else 0
+        eff_cost = float(cpa) if cpa is not None else float(r.cost_rank)
+        return (reliable, quota_band, round(eff_cost, 4), int(r.cost_rank), -(acc_rate or 0.0), r.route_key)
 
     return min(pool, key=routine_key), None
 
@@ -678,6 +843,8 @@ def route_scoreboard(conn: sqlite3.Connection) -> list[dict[str, Any]]:
                 "cost_per_accepted": st.get("cost_per_accepted"),
                 "infra_fail_rate": st.get("infra_fail_rate"),
                 "median_s": st.get("median_s"),
+                "demoted_types": sorted((st.get("demoted_types") or {}).keys()) if isinstance(st.get("demoted_types"), dict) else [],
+                "overseer_accepted_rate": ((st.get("by_type") or {}).get("overseer") or {}).get("accepted_rate"),
             }
         )
     return out

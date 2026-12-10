@@ -571,6 +571,17 @@ def build_inbox(conn: sqlite3.Connection, *, project: str | None = None) -> list
                 "detail": (t.result or "Task failed")[:180],
                 "ts": float(t.updated_at or t.created_at),
             })
+        elif t.status == "done" and t.worktree_branch and not labels.get("merged_at") and not labels.get("no_merge"):
+            items.append({
+                "kind": "worktree_ready",
+                "id": t.id,
+                "project": t.project,
+                "goal_id": t.goal_id,
+                "title": t.title,
+                "detail": f"Unmerged branch {t.worktree_branch}",
+                "branch": t.worktree_branch,
+                "ts": float(t.updated_at or t.created_at),
+            })
 
     goals = db.list_goals(conn, project=project, status="active", limit=100)
     for g in goals:
@@ -591,7 +602,7 @@ def build_inbox(conn: sqlite3.Connection, *, project: str | None = None) -> list
                 "ts": float(g.updated_at or g.created_at),
             })
 
-    order = {"approval": 0, "edit_approval": 1, "repeat_paused": 2, "goal_ready": 3, "dead_task": 4}
+    order = {"approval": 0, "edit_approval": 1, "repeat_paused": 2, "goal_ready": 3, "dead_task": 4, "worktree_ready": 5}
     items.sort(key=lambda it: (order.get(str(it.get("kind")), 9), -float(it.get("ts") or 0.0)))
     return items
 

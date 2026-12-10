@@ -67,6 +67,8 @@ KEY_SPECS: dict[str, ConfigSpec] = {
     "notify_cmd": ConfigSpec("str", "advanced", "", "Optional alert delivery: '' (off), 'desktop' (notify-send), http(s):// webhook URL, or shell command using {title}/{body}/{level}/{kind}/{project}/{task_id}/{goal_id}."),
     "notify_daily_cap": ConfigSpec("int", "advanced", 0, "Max non-critical notifications per day (0 = unlimited)."),
     "quiet_hours": ConfigSpec("str", "advanced", "", "Quiet hours window for notifications, e.g. '23:00-08:00'."),
+    "wake_triage_url": ConfigSpec("str", "advanced", "", "Optional local OpenAI-compatible /v1/chat/completions URL to binary-filter routine Overseer wakes before invoking the main model (fails open)."),
+    "wake_triage_model": ConfigSpec("str", "advanced", "", "Model name for `wake_triage_url` (e.g. 'lfm3-1.7b')."),
     "cooldown_limit": ConfigSpec("dur", "advanced", "30m", "Default route cooldown after rate-limit errors without a reset hint."),
     "cooldown_unavailable": ConfigSpec("dur", "advanced", "5m", "Default route cooldown when a harness/endpoint is unavailable."),
     "cooldown_auth": ConfigSpec("dur", "advanced", "6h", "Default route cooldown after authentication errors."),

@@ -354,12 +354,25 @@ def test_hermes_isolation_export_log_probe_and_ws_rpc(tmp_path: Path, monkeypatc
     (src / "config.yaml").write_text(
         "model:\n  provider: nous\n  name: qwen3\ndiscord:\n  token: abc\ngateway:\n  port: 1234\nterminal:\n  backend: local\n"
     )
+    (src / "plugins" / "google").mkdir(parents=True)
+    (src / "plugins" / "google" / "plugin.yaml").write_text("name: google\nkind: model-provider\n")
+    (src / "plugins" / "google" / "__init__.py").write_text("# provider\n")
+    (src / "plugins" / "model-providers" / "custom").mkdir(parents=True)
+    (src / "plugins" / "model-providers" / "custom" / "__init__.py").write_text("# custom\n")
+    (src / "plugins" / "qqbot").mkdir(parents=True)
+    (src / "plugins" / "qqbot" / "plugin.yaml").write_text("name: qqbot\nkind: platform\n")
+    (src / "plugins" / "bridge").mkdir(parents=True)
+    (src / "plugins" / "bridge" / "plugin.yaml").write_text("name: bridge\n")
     monkeypatch.setenv("HERMES_HOME", str(src))
 
     run_home = hermes_run_home(42)
     assert run_home == src / "profiles" / "ab-run-42"
     prepare_hermes_home(run_home, source=src)
     assert (run_home / "auth.json").is_file()
+    assert (run_home / "plugins" / "google" / "__init__.py").is_file()
+    assert (run_home / "plugins" / "model-providers" / "custom" / "__init__.py").is_file()
+    assert not (run_home / "plugins" / "qqbot").exists()
+    assert not (run_home / "plugins" / "bridge").exists()
     env_txt = (run_home / ".env").read_text()
     assert "OPENAI_API_KEY=sk-keep" in env_txt
     assert "DISCORD_BOT_TOKEN" not in env_txt

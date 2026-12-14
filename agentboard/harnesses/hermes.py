@@ -184,6 +184,24 @@ def keep_hermes_agent_log(home: Path | str, dest: Path | str, cap: int = 2 * 102
         return None
 
 
+def _is_model_provider_plugin(plugin_dir: Path) -> bool:
+    """Return True if *plugin_dir*'s `plugin.yaml` declares `kind: model-provider`."""
+    manifest = plugin_dir / "plugin.yaml"
+    if not manifest.is_file():
+        return False
+    try:
+        for line in manifest.read_text(errors="replace").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or ":" not in s:
+                continue
+            k, v = s.split(":", 1)
+            if k.strip() == "kind":
+                return v.strip().strip("\"'") == "model-provider"
+    except OSError:
+        return False
+    return False
+
+
 def prepare_hermes_home(dest: Path | str, source: Path | str | None = None) -> Path:
     """Create an isolated per-run HERMES_HOME with provider auth/config but no bot tokens or gateway locks."""
     src = Path(source) if source else _hermes_home()
@@ -203,6 +221,18 @@ def prepare_hermes_home(dest: Path | str, source: Path | str | None = None) -> P
     auth_dir = src / "auth"
     if auth_dir.is_dir():
         shutil.copytree(auth_dir, dst / "auth", dirs_exist_ok=True)
+    plugins_dir = src / "plugins"
+    if plugins_dir.is_dir():
+        dst_plugins = dst / "plugins"
+        ignore = shutil.ignore_patterns(".git", "__pycache__", "*.pyc")
+        mp_dir = plugins_dir / "model-providers"
+        if mp_dir.is_dir():
+            shutil.copytree(mp_dir, dst_plugins / "model-providers", dirs_exist_ok=True, symlinks=True, ignore=ignore)
+        for child in sorted(plugins_dir.iterdir()):
+            if not child.is_dir() or child.name.startswith(("_", ".")) or child.name == "model-providers":
+                continue
+            if _is_model_provider_plugin(child):
+                shutil.copytree(child, dst_plugins / child.name, dirs_exist_ok=True, symlinks=True, ignore=ignore)
     env_file = src / ".env"
     if env_file.is_file():
         out_env = dst / ".env"
